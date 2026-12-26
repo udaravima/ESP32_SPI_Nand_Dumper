@@ -33,7 +33,7 @@ typedef struct {
   uint8_t  plane_bit;       // column bit carrying the plane (nand_plane_bit)
   uint16_t cache_col;       // column of the last PAGE READ, plane bit included
   uint8_t  op_page_read, op_read_cache, op_read_cache_x4;   // from the active profile
-  bool     quad;            // current read mode: data phase on 4 lines
+  bool     quad_on;         // current read mode (not `quad`: the ESP32 toolchain headers #define it)
   uint32_t quad_fallbacks;  // pages recovered by re-reading single this session
 } nand_seq_t;
 

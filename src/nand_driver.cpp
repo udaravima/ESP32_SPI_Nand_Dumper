@@ -197,13 +197,13 @@ void nand_read_cache_quad(uint8_t *buf, int len) {
 }
 
 void nand_read_cache(uint8_t *buf, int len) {
-  nand_seq_read_cache(&s_seq, buf, len, s_seq.quad);
+  nand_seq_read_cache(&s_seq, buf, len, s_seq.quad_on);
 }
 
 nand_page_result_t nand_read_page_verified(uint32_t row_addr, uint8_t *buf, int page_size,
                                            int max_retries, uint32_t *retry_count) {
   uint32_t before = retry_count ? *retry_count : 0;
-  bool was_quad = s_seq.quad;
+  bool was_quad = s_seq.quad_on;
   nand_page_result_t r = nand_seq_read_verified(&s_seq, row_addr, buf, s_verify_buf,
                                                 page_size, max_retries, retry_count);
   if (retry_count && *retry_count != before)
@@ -212,7 +212,7 @@ nand_page_result_t nand_read_page_verified(uint32_t row_addr, uint8_t *buf, int 
   if (r == NAND_PAGE_OK_SINGLE)
     Serial.printf("[!] Quad read unstable at row 0x%06X; recovered with a single read\n",
                   (unsigned)row_addr);
-  if (was_quad && !s_seq.quad)
+  if (was_quad && !s_seq.quad_on)
     Serial.printf("[!] %u pages needed the single fallback; reading the rest single x1\n",
                   (unsigned)s_seq.quad_fallbacks);
   return r;
@@ -232,7 +232,7 @@ bool nand_quad_selftest(uint32_t probe_row, int page_size) {
 
 uint32_t nand_quad_fallbacks(void) { return s_seq.quad_fallbacks; }
 nand_read_mode_t nand_get_read_mode(void) {
-  return s_seq.quad ? NAND_READ_QUAD : NAND_READ_SINGLE;
+  return s_seq.quad_on ? NAND_READ_QUAD : NAND_READ_SINGLE;
 }
 void nand_set_read_mode(nand_read_mode_t m) { nand_seq_set_quad(&s_seq, m == NAND_READ_QUAD); }
 
