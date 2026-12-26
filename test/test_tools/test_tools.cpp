@@ -3,6 +3,7 @@
 #include <string.h>
 #include "clock_cal.h"
 #include "onfi.h"
+#include "dump_pipe.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -135,6 +136,35 @@ void test_onfi_rejects_bad_magic_and_crc(void) {
   TEST_ASSERT_FALSE(onfi_parse_page(page, &info));
 }
 
+void test_dump_pipe_ring_ping_pong(void) {
+  uint8_t s0[16], s1[16];
+  dump_pipe_ring_t r;
+  dump_pipe_ring_init(&r, s0, s1, 16);
+
+  const uint8_t *out = NULL;
+  size_t len = 0;
+  TEST_ASSERT_FALSE(dump_pipe_try_pop(&r, &out, &len));
+
+  memcpy(s0, "AAAA", 4);
+  TEST_ASSERT_TRUE(dump_pipe_try_push(&r, 4));
+  memcpy(s1, "BBBB", 4);
+  TEST_ASSERT_TRUE(dump_pipe_try_push(&r, 4));
+  TEST_ASSERT_FALSE(dump_pipe_try_push(&r, 4));  // both slots full
+
+  TEST_ASSERT_TRUE(dump_pipe_try_pop(&r, &out, &len));
+  TEST_ASSERT_EQUAL_UINT(4, len);
+  TEST_ASSERT_EQUAL_MEMORY("AAAA", out, 4);
+  dump_pipe_release_consumed(&r);
+
+  TEST_ASSERT_TRUE(dump_pipe_try_pop(&r, &out, &len));
+  TEST_ASSERT_EQUAL_MEMORY("BBBB", out, 4);
+  dump_pipe_release_consumed(&r);
+  TEST_ASSERT_FALSE(dump_pipe_try_pop(&r, &out, &len));
+
+  dump_pipe_ring_close(&r);
+  TEST_ASSERT_FALSE(dump_pipe_try_push(&r, 4));
+}
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_clock_cal_picks_fastest_stable);
@@ -143,5 +173,6 @@ int main(void) {
   RUN_TEST(test_onfi_parse_and_build_profile);
   RUN_TEST(test_onfi_recovers_from_corrupt_first_copy);
   RUN_TEST(test_onfi_rejects_bad_magic_and_crc);
+  RUN_TEST(test_dump_pipe_ring_ping_pong);
   return UNITY_END();
 }

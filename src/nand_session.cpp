@@ -1,6 +1,7 @@
 #include "nand_session.h"
 #include "dump_header.h"   // dump_crc32
 #include "eeprom_seq.h"    // eeprom_i2c_base, eeprom_spi_status_plausible
+#include "config_store.h"  // CONFIG_* clamp macros only (no link dependency)
 #include <string.h>
 
 static void put_u16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
@@ -235,6 +236,55 @@ static nand_sess_action_t do_reread(nand_session_t *s, const nand_link_t *l) {
   return NAND_SESS_REREAD;
 }
 
+static nand_sess_action_t do_cfg(nand_session_t *s, const nand_link_t *l) {
+  uint8_t in[NAND_CFG_PAYLOAD_SIZE];
+  if (l->read(l->ctx, in, sizeof(in), s->timeout_ms) != sizeof(in)) {
+    reply(l, NAND_CMD_CFG, NAND_PRF_E_TIMEOUT, NULL, 0);
+    return NAND_SESS_CLOSE;
+  }
+  uint32_t req_clk  = get_u32(in);
+  uint8_t  req_flg  = in[4];
+  uint8_t  req_ret  = in[5];
+  uint8_t  req_bat  = in[6];
+  uint32_t mask     = get_u32(in + 8);
+
+  if (mask & NAND_CFG_MASK_CLOCK) {
+    if (req_clk < (uint32_t)CONFIG_CLOCK_MIN_HZ) req_clk = (uint32_t)CONFIG_CLOCK_MIN_HZ;
+    if (req_clk > (uint32_t)CONFIG_CLOCK_MAX_HZ) req_clk = (uint32_t)CONFIG_CLOCK_MAX_HZ;
+    s->rt_cfg.spi_clock_hz = req_clk;
+  }
+  if (mask & NAND_CFG_MASK_ECC) {
+    s->rt_cfg.flags = (uint8_t)((s->rt_cfg.flags & ~NAND_CFG_FLAG_ECC) |
+                                (req_flg & NAND_CFG_FLAG_ECC));
+  }
+  if (mask & NAND_CFG_MASK_QUAD) {
+    s->rt_cfg.flags = (uint8_t)((s->rt_cfg.flags & ~NAND_CFG_FLAG_QUAD) |
+                                (req_flg & NAND_CFG_FLAG_QUAD));
+  }
+  if (mask & NAND_CFG_MASK_VERIFY) {
+    s->rt_cfg.flags = (uint8_t)((s->rt_cfg.flags & ~NAND_CFG_FLAG_VERIFY) |
+                                (req_flg & NAND_CFG_FLAG_VERIFY));
+  }
+  if (mask & NAND_CFG_MASK_RETRIES) {
+    s->rt_cfg.max_retries = (req_ret > CONFIG_RETRIES_MAX) ? CONFIG_RETRIES_MAX : req_ret;
+  }
+  if (mask & NAND_CFG_MASK_BATCH) {
+    if (req_bat < 1) req_bat = 1;
+    if (req_bat > CONFIG_BATCH_MAX) req_bat = CONFIG_BATCH_MAX;
+    s->rt_cfg.batch_pages = req_bat;
+  }
+
+  uint8_t out[NAND_CFG_PAYLOAD_SIZE];
+  memset(out, 0, sizeof(out));
+  put_u32(out, s->rt_cfg.spi_clock_hz);
+  out[4] = s->rt_cfg.flags;
+  out[5] = s->rt_cfg.max_retries;
+  out[6] = s->rt_cfg.batch_pages;
+  put_u32(out + 8, mask);
+  reply(l, NAND_CMD_CFG, NAND_PRF_OK, out, sizeof(out));
+  return mask ? NAND_SESS_CFG : NAND_SESS_MORE;
+}
+
 nand_sess_action_t nand_session_handle(nand_session_t *s, const nand_link_t *l, uint8_t cmd) {
   switch (cmd) {
     case NAND_CMD_INFO:
@@ -256,6 +306,8 @@ nand_sess_action_t nand_session_handle(nand_session_t *s, const nand_link_t *l, 
       return do_range(s, l);
     case NAND_CMD_REREAD:
       return do_reread(s, l);
+    case NAND_CMD_CFG:
+      return do_cfg(s, l);
     case '\r': case '\n': case ' ':
       return NAND_SESS_MORE;   // stray whitespace from a hand-typed session
     default:

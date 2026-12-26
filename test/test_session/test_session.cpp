@@ -437,6 +437,42 @@ void test_reread_valid_and_bounds(void) {
   TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_NOT_ARMED, next_resp().status);
 }
 
+void test_cfg_query_set_and_clamp(void) {
+  S.rt_cfg.spi_clock_hz = 1000000;
+  S.rt_cfg.flags = NAND_CFG_FLAG_VERIFY;
+  S.rt_cfg.max_retries = 5;
+  S.rt_cfg.batch_pages = 4;
+
+  // Query (mask = 0) returns NAND_SESS_MORE with current config
+  feed("C", 1); feed_u32(0); feed("\x00\x00\x00\x00", 4); feed_u32(0);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_MORE, run());
+  resp_t q = next_resp();
+  TEST_ASSERT_EQUAL_UINT16(NAND_CFG_PAYLOAD_SIZE, q.len);
+  TEST_ASSERT_EQUAL_UINT32(1000000u, q.payload[0] | (q.payload[1] << 8) | (q.payload[2] << 16) | ((uint32_t)q.payload[3] << 24));
+  TEST_ASSERT_EQUAL_UINT8(NAND_CFG_FLAG_VERIFY, q.payload[4]);
+  TEST_ASSERT_EQUAL_UINT8(5, q.payload[5]);
+  TEST_ASSERT_EQUAL_UINT8(4, q.payload[6]);
+
+  // Update with out-of-range values -> clamped and returns NAND_SESS_CFG
+  setUp();
+  S.rt_cfg.spi_clock_hz = 1000000;
+  S.rt_cfg.flags = 0;
+  uint32_t mask = NAND_CFG_MASK_CLOCK | NAND_CFG_MASK_ECC | NAND_CFG_MASK_QUAD |
+                  NAND_CFG_MASK_RETRIES | NAND_CFG_MASK_BATCH;
+  feed("C", 1);
+  feed_u32(200000000u);  // clamps to 80 MHz
+  uint8_t mid[4] = {NAND_CFG_FLAG_ECC | NAND_CFG_FLAG_QUAD, 250, 200, 0};
+  feed(mid, 4);
+  feed_u32(mask);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_CFG, run());
+  resp_t r = next_resp();
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_OK, r.status);
+  TEST_ASSERT_EQUAL_UINT32(80000000u, S.rt_cfg.spi_clock_hz);
+  TEST_ASSERT_EQUAL_UINT8(NAND_CFG_FLAG_ECC | NAND_CFG_FLAG_QUAD, S.rt_cfg.flags);
+  TEST_ASSERT_EQUAL_UINT8(100, S.rt_cfg.max_retries);
+  TEST_ASSERT_EQUAL_UINT8(64, S.rt_cfg.batch_pages);
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_bare_go_still_dumps);
@@ -462,5 +498,6 @@ int main(int, char **) {
   RUN_TEST(test_spi_eeprom_push_needs_a_plausible_status);
   RUN_TEST(test_range_read_valid_and_bounds);
   RUN_TEST(test_reread_valid_and_bounds);
+  RUN_TEST(test_cfg_query_set_and_clamp);
   return UNITY_END();
 }

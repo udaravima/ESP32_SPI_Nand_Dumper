@@ -42,6 +42,10 @@ int main(int argc, char **argv) {
   s.active = &active;
   s.max_page_size = 8192;
   s.timeout_ms = 100;
+  s.rt_cfg.spi_clock_hz = 1000000;
+  s.rt_cfg.flags = NAND_CFG_FLAG_VERIFY;
+  s.rt_cfg.max_retries = 5;
+  s.rt_cfg.batch_pages = 4;
   nand_session_begin(&s);
   nand_link_t l = {rd, wr, NULL};
   uint8_t c;
@@ -50,6 +54,8 @@ int main(int argc, char **argv) {
       case NAND_SESS_ARMED:
         active = s.armed;
         s.chip_state = NAND_CHIP_PUSHED;
+        break;
+      case NAND_SESS_CFG:
         break;
       case NAND_SESS_GO:
         // Stand-in for the dump: the active profile's name, NUL-padded.

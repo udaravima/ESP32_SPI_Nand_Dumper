@@ -7,6 +7,27 @@ follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Session v4/v5 surgical commands & headless config.** Added `'R'` (range
+  read: `--start-page` / `--pages`), `'X'` (selective page re-read and in-place
+  healing: `--fix-badpages`), and `'C'` (runtime config query/update: `--clock`,
+  `--ecc`, `--quad`/`--single`, `--no-verify`, `--retries`, `--batch`).
+- **USB/Serial binary mode (`--serial`).** `link_transport_t` unifies WiFi TCP
+  and Serial/USB-CDC (`NBIN`/`NOK!` knock with silenced ASCII logs while active).
+- **Dual-core ping-pong TX pipeline.** `dump_pipe_esp` overlaps SPI reads with
+  transport writes across both ESP32 cores via FreeRTOS semaphores (falls back
+  cleanly to single-buffer send when heap is tight).
+- **Read-only `flashrom` `serprog` bridge.** Pure C `serprog` engine (`SERP`
+  serial knock) blocking write/erase/status-mutation opcodes with `S_NAK`.
+- **ONFI 1.0 parameter page auto-discovery.** SPI NAND counterpart to SFDP
+  (`src/onfi.*` + read-only `nand_probe_onfi()` restoring `B0h`).
+- **Auto-clock calibration ladder (`[K]` in serial menu).** Steps through
+  `1/2/4/10/20/40 MHz` verifying two reads per speed against the 1 MHz baseline.
+- **mDNS & bounded TCP full-write loop.** Advertises `esp-dumper.local`
+  (`_nanddumper._tcp`) and loops on partial lwIP writes up to a 5 s stall.
+- **Post-dump triage (`tools/triage_dump.py` & `verify_dump.py --triage`).**
+  Computes SHA-256, Shannon entropy, erased/zero %, automatic plane check, and
+  scans for `UBI#`, SquashFS, uImage, FDT/DTB, JFFS2, gzip, XZ, cpio, and ELF.
+  `dump.py` also runs `check_planes` automatically after full multi-plane dumps.
 - **Serial EEPROMs.** The dumper reads I2C 24xx EEPROMs (24C01 .. 24CM02) and
   SPI 25xx EEPROMs and FRAMs, 29 parts seeded from the Linux at24/at25 data
   and vendor datasheets, all compiled in. A 24xx is read in the same SOIC-8

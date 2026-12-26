@@ -474,6 +474,87 @@ def write_metadata(out_path, geom, byte_count, result=None, profile=None):
         json.dump(meta, f, indent=2)
 
 
+CFG_FMT = "<IBBBBI"
+CFG_FLAG_ECC = 1 << 0
+CFG_FLAG_QUAD = 1 << 1
+CFG_FLAG_VERIFY = 1 << 2
+CFG_MASK_CLOCK = 1 << 0
+CFG_MASK_ECC = 1 << 1
+CFG_MASK_QUAD = 1 << 2
+CFG_MASK_VERIFY = 1 << 3
+CFG_MASK_RETRIES = 1 << 4
+CFG_MASK_BATCH = 1 << 5
+
+
+class SerialLink:
+    """Socket-shaped wrapper around a pyserial port using the 'NBIN'/'NOK!' knock."""
+
+    def __init__(self, ser, timeout=30.0):
+        self._ser = ser
+        self._timeout = timeout
+        self._ser.timeout = timeout
+
+    def knock(self):
+        self._ser.write(b"NBIN")
+        self._ser.flush()
+        ack = self.recv(4)
+        if ack != b"NOK!":
+            raise IOError(f"serial binary knock failed (got {ack!r})")
+
+    def sendall(self, data):
+        self._ser.write(data)
+        self._ser.flush()
+
+    def recv(self, n):
+        return self._ser.read(n)
+
+    def gettimeout(self):
+        return self._timeout
+
+    def settimeout(self, t):
+        self._timeout = t
+        self._ser.timeout = t
+
+    def close(self):
+        self._ser.close()
+
+
+def configure_device(sock, clock=None, ecc=None, quad=None, verify=None,
+                     retries=None, batch=None):
+    """Send session v5 'C' runtime config command; returns active config dict."""
+    flags = 0
+    mask = 0
+    if clock is not None:
+        mask |= CFG_MASK_CLOCK
+    if ecc is not None:
+        mask |= CFG_MASK_ECC
+        if ecc:
+            flags |= CFG_FLAG_ECC
+    if quad is not None:
+        mask |= CFG_MASK_QUAD
+        if quad:
+            flags |= CFG_FLAG_QUAD
+    if verify is not None:
+        mask |= CFG_MASK_VERIFY
+        if verify:
+            flags |= CFG_FLAG_VERIFY
+    if retries is not None:
+        mask |= CFG_MASK_RETRIES
+    if batch is not None:
+        mask |= CFG_MASK_BATCH
+    payload = struct.pack(CFG_FMT, clock or 0, flags, retries or 0, batch or 0, 0, mask)
+    body = command(sock, "C", payload)
+    clk, flg, ret, bat, _, _ = struct.unpack(CFG_FMT, body)
+    return {
+        "spi_clock_hz": clk,
+        "ecc_on": bool(flg & CFG_FLAG_ECC),
+        "quad": bool(flg & CFG_FLAG_QUAD),
+        "verify": bool(flg & CFG_FLAG_VERIFY),
+        "max_retries": ret,
+        "batch_pages": bat,
+    }
+
+
 def _read_dump_header_or_refusal(sock, cmd):
     """After 'G', 'R', or 'X', read either a 32-byte NANDMP header or an NRSP refusal."""
     first = recv_exact(sock, 4)
@@ -556,6 +637,17 @@ def parse_args(argv=None):
     ap.add_argument("--fix-badpages", dest="fix_badpages",
                     help="Surgical repair (session v4 'X'): re-read only pages listed in "
                     "<dump>.badpages.json and patch CRC-good pages in place.")
+    ap.add_argument("--serial", help="Connect via USB/Serial binary mode (NBIN) instead of TCP.")
+    ap.add_argument("--baud", type=int, default=921600,
+                    help="Baud rate for --serial (default 921600; ignored by native USB-CDC).")
+    ap.add_argument("--clock", type=int, help="Override SPI clock Hz via session v5 'C'.")
+    ap.add_argument("--ecc", choices=("on", "off"), help="Toggle on-die ECC via session v5 'C'.")
+    ap.add_argument("--quad", action="store_true", help="Enable quad x4 read via session v5 'C'.")
+    ap.add_argument("--single", action="store_true", help="Force single x1 read via session v5 'C'.")
+    ap.add_argument("--no-verify", dest="no_verify", action="store_true",
+                    help="Disable double-read verify via session v5 'C'.")
+    ap.add_argument("--retries", type=int, help="Override max retries via session v5 'C'.")
+    ap.add_argument("--batch", type=int, help="Override batch pages/write via session v5 'C'.")
     return ap.parse_args(argv)
 
 
@@ -630,18 +722,46 @@ def main(argv=None):
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     os.makedirs(out_dir or '.', exist_ok=True)
 
-    print(f"[*] Connecting to ESP32 at {ip}:{port}...")
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(30)
-        sock.connect((ip, port))
-    except Exception as e:
-        print(f"[!] Could not connect: {e}")
-        sys.exit(1)
+    if args.serial:
+        print(f"[*] Connecting to ESP32 via serial {args.serial} @ {args.baud}...")
+        try:
+            import serial  # lazy import: optional dependency
+            ser = serial.Serial(args.serial, args.baud, timeout=30)
+            sock = SerialLink(ser, timeout=30)
+            sock.knock()
+        except ImportError:
+            print("[!] --serial requires pyserial: pip install pyserial")
+            sys.exit(1)
+        except Exception as e:
+            print(f"[!] Could not open serial binary link: {e}")
+            sys.exit(1)
+    else:
+        print(f"[*] Connecting to ESP32 at {ip}:{port}...")
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(30)
+            sock.connect((ip, port))
+        except Exception as e:
+            print(f"[!] Could not connect: {e}")
+            sys.exit(1)
 
     print("[+] Connected!")
     try:
         profile = prepare_profile(sock, args.chip, saved)
+        want_cfg = any(v is not None for v in (args.clock, args.ecc, args.retries, args.batch)) \
+            or args.quad or args.single or args.no_verify
+        if want_cfg:
+            quad_opt = True if args.quad else (False if args.single else None)
+            ecc_opt = (args.ecc == "on") if args.ecc is not None else None
+            verify_opt = False if args.no_verify else None
+            active_cfg = configure_device(sock, clock=args.clock, ecc=ecc_opt,
+                                          quad=quad_opt, verify=verify_opt,
+                                          retries=args.retries, batch=args.batch)
+            print(f"[*] Device config: clk={active_cfg['spi_clock_hz']} Hz "
+                  f"ecc={'on' if active_cfg['ecc_on'] else 'off'} "
+                  f"{'quad' if active_cfg['quad'] else 'single'} "
+                  f"verify={'on' if active_cfg['verify'] else 'off'} "
+                  f"retries={active_cfg['max_retries']} batch={active_cfg['batch_pages']}")
     except (SessionError, IOError, ValueError) as e:
         print(f"[!] {e}")
         sock.close()

@@ -274,3 +274,37 @@ bool nand_probe_onfi(onfi_info_t *out) {
   nand_set_feature(s_cfg_addr, saved_cfg);
   return ok;
 }
+
+// Arbitrary half-duplex SPI operation for serprog (tx bytes then rx bytes).
+// Uses command_bits=0, address_bits=0 via SPI_TRANS_VARIABLE_CMD/ADDR so any
+// opcode+address sequence fits cleanly.
+bool nand_spi_raw_op(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
+  if (!s_spi) return false;
+  if (tx_len == 0 && rx_len == 0) return true;
+  if (tx_len > 0 && !tx) return false;
+  if (rx_len > 0 && !rx) return false;
+
+  uint8_t *dma_tx = tx_len ? (uint8_t *)heap_caps_malloc(tx_len, MALLOC_CAP_DMA) : NULL;
+  uint8_t *dma_rx = rx_len ? (uint8_t *)heap_caps_malloc(rx_len, MALLOC_CAP_DMA) : NULL;
+  if ((tx_len && !dma_tx) || (rx_len && !dma_rx)) {
+    free(dma_tx);
+    free(dma_rx);
+    return false;
+  }
+  if (tx_len) memcpy(dma_tx, tx, tx_len);
+
+  spi_transaction_ext_t t = {};
+  t.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
+  t.command_bits = 0;
+  t.address_bits = 0;
+  t.base.length = tx_len * 8;
+  t.base.tx_buffer = dma_tx;
+  t.base.rxlength = rx_len * 8;
+  t.base.rx_buffer = dma_rx;
+
+  esp_err_t ret = spi_device_polling_transmit(s_spi, (spi_transaction_t *)&t);
+  if (ret == ESP_OK && rx_len) memcpy(rx, dma_rx, rx_len);
+  free(dma_tx);
+  free(dma_rx);
+  return ret == ESP_OK;
+}

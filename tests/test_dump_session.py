@@ -520,3 +520,53 @@ def test_c_device_reread_and_bad_range_refusal(device_bin):
     )
     assert fout.getvalue() == expected
     assert dev.close() == 0
+
+
+# ---- session v5: runtime config ('C') & SerialLink knock ---------------------------
+def test_c_device_runtime_config(device_bin):
+    dev = PipeDevice(device_bin, DS35_ID)
+    initial = dump.configure_device(dev)
+    assert initial["spi_clock_hz"] == 1000000
+    assert initial["verify"] is True and initial["max_retries"] == 5
+
+    updated = dump.configure_device(dev, clock=10000000, ecc=True, quad=True,
+                                    verify=False, retries=2, batch=16)
+    assert updated == {
+        "spi_clock_hz": 10000000,
+        "ecc_on": True,
+        "quad": True,
+        "verify": False,
+        "max_retries": 2,
+        "batch_pages": 16,
+    }
+    assert dev.close() == 0
+
+
+def test_serial_link_knock_handshake():
+    class FakeSerial:
+        def __init__(self, reply):
+            self.written = b""
+            self.reply = reply
+            self.timeout = None
+
+        def write(self, data):
+            self.written += data
+
+        def flush(self):
+            pass
+
+        def read(self, n):
+            out, self.reply = self.reply[:n], self.reply[n:]
+            return out
+
+        def close(self):
+            pass
+
+    ser = FakeSerial(b"NOK!")
+    link = dump.SerialLink(ser)
+    link.knock()
+    assert ser.written == b"NBIN"
+
+    bad = FakeSerial(b"NOPE")
+    with pytest.raises(IOError, match="knock failed"):
+        dump.SerialLink(bad).knock()

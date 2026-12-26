@@ -59,6 +59,9 @@ nand_read_mode_t nand_get_read_mode(void);
 // SPI NOR driver's transport; see nor_driver.h).
 void      nand_spi_xfer(uint8_t cmd, uint32_t addr, uint8_t addr_bits, uint8_t dummy_bits,
                         uint8_t *rx, int rx_len, bool quad);
+// Arbitrary half-duplex SPI transaction (tx_len bytes out, then rx_len bytes
+// back) for the read-only serprog bridge.
+bool      nand_spi_raw_op(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len);
 void      nand_set_read_mode(nand_read_mode_t m);
 
 #endif // NAND_DRIVER_H
