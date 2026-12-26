@@ -6,6 +6,16 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.0-rc.1] - 2026-12-26
+
+Pre-release milestone spanning the v4 chip database, multi-family read-only
+support (SPI NAND, SPI NOR/SFDP, I2C/SPI EEPROMs, Microwire `93Cxx`), Session
+v4/v5 surgical commands, USB/Serial binary mode, dual-core ping-pong pipe,
+read-only `flashrom` `serprog` bridge, zero-install WebSerial UI, and the
+KiCad 10 ESP32-S3 Chip Hat v1.0 PCB + JLCPCB fab package. Verified in host
+pytest, native Unity simulators, WebSerial unit tests, dual-target ESP32 builds,
+and KiCad ERC/DRC; **physical bench testing on silicon is still pending.**
+
 ### Added
 - **ESP32-S3 Chip Hat KiCad 10 PCB & JLCPCB fab package (`hardware/esp32-chip-hat/`).**
   Upgraded project/schematic to KiCad 10 (`SW_Slide_SPDT_Straight_CK_OS102011MS2Q`),
@@ -76,8 +86,6 @@ follow [Semantic Versioning](https://semver.org/).
   `dump.py` recorded in the sidecar) instead of a fixed spare[0] byte; a marker
   on a block's last page now pads the whole block. `--profile` also supplies
   the geometry when there is no sidecar.
-
-### Added
 - **Vendor-profile stage 3: push a profile for chips the firmware doesn't
   carry.** A client connection is now a small command session: `I` (what did
   the device detect), `P` (push a `PRF` profile blob), `A` (arm it) and `G`
