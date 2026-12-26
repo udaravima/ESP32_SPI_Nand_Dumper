@@ -1,5 +1,7 @@
 # ESP32-S3 Chip Hat (Carrier Board v1.0)
 
+> **v2.0 available:** For the **ESP32-S3 Super Mini (`FH4R2`)** with **true bidirectional Quad-SPI & I2C** translation (`SN74LVC2T45` + `TXS0104E`), isolated `5V→3.3V/1.8V` LDOs, `V_TGT` ADC sensing, ESD protection, and 33 Ω series damping, see [../esp32-s3-supermini-carrier/](../esp32-s3-supermini-carrier/). This v1.0 design remains intact for reference (`SN74AXC4T774` fixed-direction SPI/Microwire hat for `esp32-s3-devkitc-1`).
+
 A low-cost, 2-layer **56 × 38 mm** KiCad 10 carrier hat designed for JLCPCB fabrication that eliminates long jumper wires, protects **1.8 V** flash chips from accidental 3.3 V damage, adds software-controlled target power cycling, and provides a physical **RO / RW** interlock switch.
 
 > **Status:** Schematic (`kicad-cli sch erc`), routed 2-layer PCB (`kicad-cli pcb drc --schematic-parity`), and JLCPCB manufacturing package (`fab/`) are complete — **0 ERC errors, 0 DRC errors, 0 unconnected pads, 0 schematic parity issues**. **Verify LCSC part numbers, pinouts, rotation offsets, and stock against current manufacturer datasheets and `jlcpcb.com` before ordering** (consistency-only BOM — datasheets are not bundled in this repo).

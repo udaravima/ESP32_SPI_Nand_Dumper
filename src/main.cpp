@@ -18,6 +18,7 @@
 #include "serprog.h"
 #include "config_store.h"
 #include "sys_info.h"
+#include "hat_ctrl_esp.h"
 
 #define MAX_PAGE_SIZE 8192  // upper bound for buffer/transfer sizing
 // Session timeouts: how long a connected client may sit between commands, and
@@ -287,6 +288,14 @@ void show_menu() {
   Serial.println("========================================");
   Serial.println("  ESP32 SPI Flash Dumper v4.0.0-rc.1 — Config");
   Serial.println("========================================");
+#ifdef BOARD_S3_SUPERMINI
+  {
+    uint32_t mv = hat_read_vtgt_mv();
+    Serial.printf("  Target rail: %u mV (%s) | Interlock: %s  ([V] power-cycle)\n",
+                  (unsigned)mv, hat_rail_name(hat_get_rail()),
+                  hat_is_rw_enabled() ? "RW" : "RO");
+  }
+#endif
   const uint8_t *id = id_view(cur_family());
   const char *fam = family_name(cur_family());
   bool ee = chip_family_is_eeprom(cur_family());
@@ -479,6 +488,15 @@ void config_menu() {
       case 'K':
         auto_calibrate_clock();
         break;
+#ifdef BOARD_S3_SUPERMINI
+      case 'V':
+        {
+          uint32_t mv = hat_power_cycle(700);
+          Serial.printf("  [*] Target power-cycled: V_TGT = %u mV (%s)\n",
+                        (unsigned)mv, hat_rail_name(hat_get_rail()));
+        }
+        break;
+#endif
       case '6':
         cfg_verify = !cfg_verify;
         Serial.printf("  Verify reads: %s\n", cfg_verify ? "ON" : "OFF");
@@ -936,6 +954,7 @@ void setup() {
   Serial.println("========================================");
 
   sys_info_report();   // runtime board capabilities (portable across ESP32 variants)
+  hat_init();          // carrier v2.0 rail power-up, voltage check, and RGB LED (no-op on v1/classic)
 
   // ---- Bring SPI up slow, detect the chip ----
   nand_config_t nand_cfg = NAND_DEFAULT_CONFIG();
@@ -1162,6 +1181,7 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
   uint32_t total_bytes = total_pages * (uint32_t)cfg_page_size;
   const char *mode_lbl = (plan->mode == DUMP_RANGE) ? "range "
                        : (plan->mode == DUMP_LIST)  ? "reread " : "full ";
+  hat_led_set(0, 20, 24);   // cyan: dump active
   QLOG("[*] Starting %s%s dump (%u pages) via %s...\n",
        mode_lbl, family_name(g_active.family), (unsigned)total_pages, link->name);
 
@@ -1368,6 +1388,7 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
   free(batch_buf);
 
   if (aborted) {
+    hat_led_set(32, 0, 0);
     QLOG("[!] Dump aborted after %u/%u pages (client disconnected).\n",
          (unsigned)pagesDone, (unsigned)total_pages);
     return;
@@ -1375,6 +1396,9 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
 
   unsigned long elapsed = (millis() - startTime) / 1000;
   float totalMB = total_bytes / (1024.0 * 1024.0);
+  if (failedPages > 0 || eccUncorrectable > 0) hat_led_set(32, 0, 0);
+  else if (retryCount > 0 || singleRescued > 0 || eccRefresh > 0) hat_led_set(28, 16, 0);
+  else hat_led_set(0, 24, 0);
   QLOG("\n[+] Dump complete!\n");
   QLOG("[+] %.1f MB in %lu sec (%.2f MB/s)\n",
        totalMB, elapsed, elapsed > 0 ? totalMB / elapsed : 0);
