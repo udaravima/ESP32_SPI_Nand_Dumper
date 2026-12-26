@@ -108,7 +108,7 @@ void test_clean_quad_stays_quad(void) {
   verified_dump(&ok, &rescued, &unstable, &wrong);
   TEST_ASSERT_EQUAL_INT(BLOCKS * PPB, ok);
   TEST_ASSERT_EQUAL_INT(0, wrong);
-  TEST_ASSERT_TRUE(seq.quad);
+  TEST_ASSERT_TRUE(seq.quad_on);
   TEST_ASSERT_EQUAL_INT(0, chip.single_reads);
 }
 
@@ -125,7 +125,7 @@ void test_broken_quad_falls_back_to_single_and_dump_is_exact(void) {
   TEST_ASSERT_EQUAL_INT(BLOCKS * PPB - NAND_QUAD_FALLBACK_LIMIT, ok);
   TEST_ASSERT_EQUAL_INT(0, unstable);
   TEST_ASSERT_EQUAL_INT(0, wrong);
-  TEST_ASSERT_FALSE(seq.quad);
+  TEST_ASSERT_FALSE(seq.quad_on);
   // Quad was only tried on the rescued pages; each page read the array once.
   TEST_ASSERT_EQUAL_INT(NAND_QUAD_FALLBACK_LIMIT * (1 + 3), chip.quad_reads);
   TEST_ASSERT_EQUAL_INT(BLOCKS * PPB, chip.page_reads);
@@ -140,7 +140,7 @@ void test_one_bad_quad_page_keeps_quad(void) {
   verified_dump(&ok, &rescued, &unstable, &wrong);
   TEST_ASSERT_EQUAL_INT(1, rescued);
   TEST_ASSERT_EQUAL_INT(0, wrong);
-  TEST_ASSERT_TRUE(seq.quad);
+  TEST_ASSERT_TRUE(seq.quad_on);
   TEST_ASSERT_EQUAL_UINT32(1, seq.quad_fallbacks);
 }
 
@@ -152,7 +152,7 @@ void test_noisy_single_reports_unstable(void) {
   chip.quad_noisy = chip.single_noisy = true;
   verified_dump(&ok, &rescued, &unstable, &wrong);
   TEST_ASSERT_EQUAL_INT(BLOCKS * PPB, unstable);
-  TEST_ASSERT_TRUE(seq.quad);    // no page was ever rescued by single
+  TEST_ASSERT_TRUE(seq.quad_on);    // no page was ever rescued by single
 }
 
 // Resetting the read mode starts a new session with a fresh fallback count.

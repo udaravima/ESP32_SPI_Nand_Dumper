@@ -25,6 +25,7 @@ const char *nand_prf_err_name(nand_prf_err_t e) {
     case NAND_PRF_E_NOT_ARMED:    return "E_NOT_ARMED";
     case NAND_PRF_E_BAD_CMD:      return "E_BAD_CMD";
     case NAND_PRF_E_TIMEOUT:      return "E_TIMEOUT";
+    case NAND_PRF_E_BAD_RANGE:    return "E_BAD_RANGE";
   }
   return "E_?";
 }

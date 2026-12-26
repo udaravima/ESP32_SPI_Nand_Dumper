@@ -486,3 +486,87 @@ def test_c_device_spi_eeprom_needs_a_plausible_status(device_bin):
     dev.sendall(b"G")
     assert dump.recv_exact(dev, 24).rstrip(b"\0") == b"25xx040"
     assert dev.close() == 0
+
+
+# ---- session v4: range read ('R') & selective page re-read ('X') --------------------
+def test_c_device_range_read_streams_framed_slice(device_bin):
+    dev = PipeDevice(device_bin, DS35_ID)
+    geom = dump.send_range_request(dev, 5, 3)
+    assert geom["total_pages"] == 3 and geom["page_size"] == 16
+    assert geom["flags"] & dump.FLAG_PAGECRC
+    import io
+    fout = io.BytesIO()
+    res = dump.receive_pages(dev, geom, fout)
+    assert res.bad_pages == [] and res.pages_received == 3 and not res.truncated
+    expected = b"".join(
+        bytes((p * 31 + b) & 0xFF for b in range(16)) for p in (5, 6, 7)
+    )
+    assert fout.getvalue() == expected
+    assert dev.close() == 0
+
+
+def test_c_device_reread_and_bad_range_refusal(device_bin):
+    dev = PipeDevice(device_bin, DS35_ID)
+    with pytest.raises(dump.SessionError, match="E_BAD_RANGE"):
+        dump.send_range_request(dev, 100000, 1)
+    geom = dump.send_reread_request(dev, [2, 9])
+    assert geom["total_pages"] == 2
+    import io
+    fout = io.BytesIO()
+    res = dump.receive_pages(dev, geom, fout)
+    assert res.bad_pages == [] and res.pages_received == 2
+    expected = b"".join(
+        bytes((p * 31 + b) & 0xFF for b in range(16)) for p in (2, 9)
+    )
+    assert fout.getvalue() == expected
+    assert dev.close() == 0
+
+
+# ---- session v5: runtime config ('C') & SerialLink knock ---------------------------
+def test_c_device_runtime_config(device_bin):
+    dev = PipeDevice(device_bin, DS35_ID)
+    initial = dump.configure_device(dev)
+    assert initial["spi_clock_hz"] == 1000000
+    assert initial["verify"] is True and initial["max_retries"] == 5
+
+    updated = dump.configure_device(dev, clock=10000000, ecc=True, quad=True,
+                                    verify=False, retries=2, batch=16)
+    assert updated == {
+        "spi_clock_hz": 10000000,
+        "ecc_on": True,
+        "quad": True,
+        "verify": False,
+        "max_retries": 2,
+        "batch_pages": 16,
+    }
+    assert dev.close() == 0
+
+
+def test_serial_link_knock_handshake():
+    class FakeSerial:
+        def __init__(self, reply):
+            self.written = b""
+            self.reply = reply
+            self.timeout = None
+
+        def write(self, data):
+            self.written += data
+
+        def flush(self):
+            pass
+
+        def read(self, n):
+            out, self.reply = self.reply[:n], self.reply[n:]
+            return out
+
+        def close(self):
+            pass
+
+    ser = FakeSerial(b"NOK!")
+    link = dump.SerialLink(ser)
+    link.knock()
+    assert ser.written == b"NBIN"
+
+    bad = FakeSerial(b"NOPE")
+    with pytest.raises(IOError, match="knock failed"):
+        dump.SerialLink(bad).knock()

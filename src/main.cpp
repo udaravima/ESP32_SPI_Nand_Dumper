@@ -6,10 +6,16 @@
 #include "nand_profile.h"
 #include "chip_detect.h"
 #include "sfdp.h"
+#include "onfi.h"
+#include "clock_cal.h"
 #include "nand_session.h"
 #include "nand_addr.h"
 #include "dump_header.h"
 #include "wifi_transport.h"
+#include "link_transport.h"
+#include "serial_transport.h"
+#include "dump_pipe_esp.h"
+#include "serprog.h"
 #include "config_store.h"
 #include "sys_info.h"
 
@@ -58,8 +64,20 @@ static uint8_t  g_i2c_base = EEPROM_I2C_BASE;  // where the picked 24xx answers
 static uint8_t  g_spi_ee_sr = 0xFF;            // RDSR as read (0xFF: nothing answered)
 // ===================================================
 
+typedef enum { DUMP_FULL = 0, DUMP_RANGE = 1, DUMP_LIST = 2 } dump_mode_t;
+typedef struct {
+  dump_mode_t     mode;
+  uint32_t        start_page;
+  uint32_t        count;
+  const uint32_t *pages;
+} dump_plan_t;
+
 void cmd_dump(bool verify);
+void cmd_dump_plan(bool verify, const dump_plan_t *plan,
+                   const link_transport_t *link, bool quiet);
 void apply_runtime_settings();
+static void apply_quiet_settings();
+static void auto_calibrate_clock();
 static void adopt_profile(const active_profile_t *p, nand_chip_state_t state);
 String read_serial_line();
 
@@ -317,6 +335,7 @@ void show_menu() {
   }
   Serial.println("  -- SPI --");
   Serial.printf( "  [4] SPI Clock (Hz):  %d\n", cfg_spi_clock_hz);
+  Serial.println("  [K] Auto-calibrate SPI clock (1..40 MHz ladder)");
   Serial.printf( "  [5] Read Mode:       %s\n",
                  cfg_read_mode == NAND_READ_QUAD ? "Quad x4" : "Single x1");
   Serial.printf( "  [6] Verify Reads:    %s\n", cfg_verify ? "ON" : "OFF");
@@ -456,6 +475,9 @@ void config_menu() {
       case '5':
         cfg_read_mode = (cfg_read_mode == NAND_READ_QUAD) ? NAND_READ_SINGLE : NAND_READ_QUAD;
         Serial.printf("  Read mode: %s\n", cfg_read_mode == NAND_READ_QUAD ? "Quad x4" : "Single x1");
+        break;
+      case 'K':
+        auto_calibrate_clock();
         break;
       case '6':
         cfg_verify = !cfg_verify;
@@ -717,64 +739,156 @@ static void adopt_profile(const active_profile_t *p, nand_chip_state_t state) {
                   g_active.name, g_active.vcc_mv);
 }
 
-static size_t link_read(void *, uint8_t *buf, size_t n, uint32_t timeout_ms) {
+static size_t wifi_link_read(void *, uint8_t *buf, size_t n, uint32_t timeout_ms) {
   return wifi_transport_read(buf, n, timeout_ms);
 }
-static size_t link_write(void *, const uint8_t *buf, size_t n) {
+static size_t wifi_link_write(void *, const uint8_t *buf, size_t n) {
   return wifi_transport_send(buf, n);
 }
+static void wifi_link_close(void *) {
+  wifi_transport_close();
+}
 
-// One client connection: answer I/P/A until G (dump) or the link drops.
-// A bare 'G' goes straight to the dump, as before stage 3.
-static void serve_session() {
-  static const nand_link_t link = { link_read, link_write, NULL };
+static const link_transport_t g_wifi_link = {
+  wifi_link_read, wifi_link_write, wifi_link_close, "wifi", NULL
+};
+
+static void apply_quiet_settings() {
+  if (chip_family_is_eeprom(cur_family())) return;
+  nand_set_clock(cfg_spi_clock_hz);
+  if (is_nor()) {
+    nor_apply_profile(&g_active);
+    nor_set_read_mode(cfg_read_mode);
+  } else {
+    nand_apply_profile(&g_active);
+    nand_set_plane_config(cfg_planes, cfg_page_addr_bits, cfg_page_size - cfg_spare_size);
+    nand_set_ecc(cfg_ecc_on);
+    nand_set_read_mode(cfg_read_mode);
+  }
+}
+
+static void sync_rt_cfg_to_session() {
+  g_session.rt_cfg.spi_clock_hz = (uint32_t)cfg_spi_clock_hz;
+  g_session.rt_cfg.flags = (cfg_ecc_on ? NAND_CFG_FLAG_ECC : 0)
+                         | (cfg_read_mode == NAND_READ_QUAD ? NAND_CFG_FLAG_QUAD : 0)
+                         | (cfg_verify ? NAND_CFG_FLAG_VERIFY : 0);
+  g_session.rt_cfg.max_retries = (uint8_t)cfg_max_retries;
+  g_session.rt_cfg.batch_pages = (uint8_t)cfg_batch_pages;
+}
+
+static void apply_rt_cfg_from_session(bool quiet) {
+  cfg_spi_clock_hz = (int)g_session.rt_cfg.spi_clock_hz;
+  cfg_ecc_on       = (g_session.rt_cfg.flags & NAND_CFG_FLAG_ECC) != 0;
+  cfg_read_mode    = (g_session.rt_cfg.flags & NAND_CFG_FLAG_QUAD)
+                       ? NAND_READ_QUAD : NAND_READ_SINGLE;
+  cfg_verify       = (g_session.rt_cfg.flags & NAND_CFG_FLAG_VERIFY) != 0;
+  cfg_max_retries  = (int)g_session.rt_cfg.max_retries;
+  cfg_batch_pages  = (int)g_session.rt_cfg.batch_pages;
+  if (quiet) apply_quiet_settings();
+  else apply_runtime_settings();
+}
+
+// Read-only flashrom serprog bridge over a link_transport_t.
+static bool serprog_spi_cb(void *, const uint8_t *tx, size_t tx_len,
+                           uint8_t *rx, size_t rx_len) {
+  return nand_spi_raw_op(tx, tx_len, rx, rx_len);
+}
+static uint32_t serprog_freq_cb(void *, uint32_t hz) {
+  if (nand_set_clock((int)hz) == ESP_OK) cfg_spi_clock_hz = (int)hz;
+  return (uint32_t)cfg_spi_clock_hz;
+}
+static void serve_serprog(const link_transport_t *transport) {
+  static serprog_t sp;
+  memset(&sp, 0, sizeof(sp));
+  sp.spi_op = serprog_spi_cb;
+  sp.set_freq = serprog_freq_cb;
+  sp.spi_freq_hz = (uint32_t)cfg_spi_clock_hz;
+  sp.timeout_ms = 5000;
+  sp.allow_writes = false;   // strictly read-only
+  serprog_link_t sl = { transport->read, transport->write, transport->ctx };
+  uint8_t cmd;
+  while (transport->read(transport->ctx, &cmd, 1, 30000) == 1) {
+    if (!serprog_handle(&sp, &sl, cmd)) break;
+  }
+  transport->close(transport->ctx);
+}
+
+// One client connection: answer I/P/A/C until G/R/X (dump) or the link drops.
+// When `quiet` is true (binary USB/Serial mode), suppress ASCII Serial logs.
+static void serve_session(const link_transport_t *transport, bool quiet) {
+  const nand_link_t link = { transport->read, transport->write, transport->ctx };
   g_session.max_page_size = MAX_PAGE_SIZE;
   g_session.timeout_ms = SESSION_PAYLOAD_MS;
   memcpy(g_session.id, g_id, sizeof(g_id));
   memcpy(g_session.nor_id, g_nor_id, sizeof(g_nor_id));
   g_session.i2c_ack_mask = g_i2c_mask;
   g_session.spi_ee_status = g_spi_ee_sr;
+  sync_rt_cfg_to_session();
   nand_session_begin(&g_session);
-  Serial.println("[*] Client connected; waiting for a command...");
+  if (!quiet) Serial.printf("[*] Client connected (%s); waiting for a command...\n", transport->name);
 
   while (true) {
     g_session.chip_state = g_chip_state;
     g_session.active = &g_active;
     uint8_t cmd;
-    if (wifi_transport_read(&cmd, 1, SESSION_IDLE_MS) != 1) {
-      Serial.println("[!] Client idle or gone; closing.");
-      wifi_transport_close();
+    if (transport->read(transport->ctx, &cmd, 1, SESSION_IDLE_MS) != 1) {
+      if (!quiet) Serial.println("[!] Client idle or gone; closing.");
+      transport->close(transport->ctx);
       return;
     }
     switch (nand_session_handle(&g_session, &link, cmd)) {
       case NAND_SESS_MORE:
-        if (cmd == NAND_CMD_PUSH)
+        if (!quiet && cmd == NAND_CMD_PUSH)
           Serial.printf("[*] Profile push: %s\n",
                         g_session.has_staged ? "verified, waiting for ARM" : "rejected");
         break;
+      case NAND_SESS_CFG:
+        apply_rt_cfg_from_session(quiet);
+        if (!quiet) Serial.printf("[*] Host updated config: clk=%d ecc=%d quad=%d verify=%d retries=%d batch=%d\n",
+                                  cfg_spi_clock_hz, cfg_ecc_on, cfg_read_mode == NAND_READ_QUAD,
+                                  cfg_verify, cfg_max_retries, cfg_batch_pages);
+        break;
       case NAND_SESS_ARMED:
         adopt_profile(&g_session.armed, NAND_CHIP_PUSHED);
-        Serial.printf("[+] Armed pushed profile %s (0x%02X 0x%02X)\n", g_active.name,
-                      id_view(g_active.family)[0], id_view(g_active.family)[1]);
-        apply_runtime_settings();
+        if (!quiet) Serial.printf("[+] Armed pushed profile %s (0x%02X 0x%02X)\n", g_active.name,
+                                  id_view(g_active.family)[0], id_view(g_active.family)[1]);
+        if (quiet) apply_quiet_settings();
+        else apply_runtime_settings();
         break;
       case NAND_SESS_GO:
+      case NAND_SESS_RANGE:
+      case NAND_SESS_REREAD: {
         if (chip_family_is_eeprom(cur_family()) && !g_known) {
-          // No EEPROM part was picked or pushed: there is nothing to read with.
           uint8_t f[NAND_RESP_HDR_SIZE + 4];
-          wifi_transport_send(f, nand_session_frame(f, NAND_CMD_GO, NAND_PRF_E_UNKNOWN_ID,
-                                                    NULL, 0));
-          Serial.println("[!] GO refused: no EEPROM part picked ([P] in the menu or dump.py --chip)");
-          wifi_transport_close();
+          transport->write(transport->ctx, f,
+                           nand_session_frame(f, cmd, NAND_PRF_E_UNKNOWN_ID, NULL, 0));
+          if (!quiet) Serial.println("[!] Request refused: no EEPROM part picked ([P] in the menu or dump.py --chip)");
+          transport->close(transport->ctx);
           return;
         }
-        Serial.println("[*] GO received!");
-        cmd_dump(cfg_verify);
-        Serial.println("[+] Dump complete. Run dump.py again to re-dump, or 'M' to reconfigure.");
+        dump_plan_t plan = {};
+        if (cmd == NAND_CMD_RANGE) {
+          plan.mode = DUMP_RANGE;
+          plan.start_page = g_session.range_start;
+          plan.count = g_session.range_count;
+          if (!quiet) Serial.printf("[*] RANGE received: start=%u count=%u\n",
+                                    (unsigned)plan.start_page, (unsigned)plan.count);
+        } else if (cmd == NAND_CMD_REREAD) {
+          plan.mode = DUMP_LIST;
+          plan.count = g_session.reread_count;
+          plan.pages = g_session.reread_pages;
+          if (!quiet) Serial.printf("[*] REREAD received: %u page(s)\n", (unsigned)plan.count);
+        } else {
+          plan.mode = DUMP_FULL;
+          if (!quiet) Serial.println("[*] GO received!");
+        }
+        cmd_dump_plan(cfg_verify, &plan, transport, quiet);
+        if (!quiet) Serial.println("[+] Dump complete. Run dump.py again to re-dump, or 'M' to reconfigure.");
         return;
+      }
       case NAND_SESS_CLOSE:
-        Serial.println("[!] Session closed after a refused command.");
-        wifi_transport_close();
+        if (!quiet) Serial.println("[!] Session closed after a refused command.");
+        transport->close(transport->ctx);
         return;
     }
   }
@@ -865,14 +979,24 @@ void setup() {
                    chip_detect_nor_id_plausible(g_nor_id) && nor_probe_sfdp(&sfdp) &&
                    sfdp_build_profile(&sfdp, g_nor_id, &sfdp_prof) &&
                    nand_profile_check(&sfdp_prof, MAX_PAGE_SIZE) == NAND_PRF_OK;
-  if (hit || from_sfdp) {
-    adopt_profile(hit ? hit : &sfdp_prof, hit ? NAND_CHIP_RESIDENT : NAND_CHIP_SFDP);
+  // A SPI NAND part in no table may carry an ONFI 1.0 parameter page.
+  active_profile_t onfi_prof;
+  onfi_info_t onfi;
+  bool from_onfi = !hit && !from_sfdp && det.state == NAND_CHIP_UNKNOWN &&
+                   !flat_id(g_id) && nand_probe_onfi(&onfi) &&
+                   onfi_build_profile(&onfi, g_id, &onfi_prof) &&
+                   nand_profile_check(&onfi_prof, MAX_PAGE_SIZE) == NAND_PRF_OK;
+  if (hit || from_sfdp || from_onfi) {
+    const active_profile_t *chosen = hit ? hit : (from_sfdp ? &sfdp_prof : &onfi_prof);
+    nand_chip_state_t st = hit ? NAND_CHIP_RESIDENT : (from_sfdp ? NAND_CHIP_SFDP : NAND_CHIP_UNKNOWN);
+    adopt_profile(chosen, st);
     cfg_read_mode = (nand_read_mode_t)g_active.read_mode;
     id = id_view(g_active.family);
     Serial.printf("[*] Detected %s %s (0x%02X 0x%02X 0x%02X)%s\n",
                   is_nor() ? "SPI NOR" : "SPI NAND", g_active.name, id[0], id[1], id[2],
                   from_choice ? " — saved choice for a shared ID; [C] in the menu changes it"
-                  : from_sfdp ? " — profile built from its SFDP table" : "");
+                  : from_sfdp ? " — profile built from its SFDP table"
+                  : from_onfi ? " — profile built from its ONFI parameter page" : "");
   } else if (det.state == NAND_CHIP_UNKNOWN && flat_id(g_id) &&
              !chip_detect_nor_id_plausible(g_nor_id) && boot_eeprom()) {
     // A serial EEPROM: picked from NVS, or at least seen answering.
@@ -924,7 +1048,7 @@ void loop() {
     announced = true;
   }
 
-  // Live reconfigure between dumps, over serial, without a reset.
+  // Live reconfigure ('M') or binary USB/Serial protocol knocks ("NBIN" / "SERP").
   if (Serial.available()) {
     char c = Serial.read();
     if (c == 'M' || c == 'm') {
@@ -933,67 +1057,152 @@ void loop() {
       persist_config();
       apply_runtime_settings();
       if (!wifi_transport_ready()) {
-        // WiFi never came up (e.g. blank creds on a fresh board) — retry now.
         if (bring_up_wifi()) Serial.println("[+] WiFi connected. Run dump.py to start a dump.");
         else Serial.println("[!] Still not connected — check credentials and press 'M' again.");
       } else {
         Serial.println("    (SPI/geometry/ECC applied now; WiFi SSID/port changes still need a reset.)");
       }
       announced = false;
+    } else if (c == 'N' || c == 'S') {
+      uint8_t tail[3] = {0};
+      link_transport_t sl = serial_transport_link();
+      if (sl.read(sl.ctx, tail, 3, 250) == 3) {
+        if (c == 'N' && memcmp(tail, "BIN", 3) == 0) {
+          sl.write(sl.ctx, (const uint8_t *)"NOK!", 4);
+          serve_session(&sl, true);
+          announced = false;
+        } else if (c == 'S' && memcmp(tail, "ERP", 3) == 0) {
+          sl.write(sl.ctx, (const uint8_t *)"SOK!", 4);
+          serve_serprog(&sl);
+          announced = false;
+        }
+      }
     }
   }
 
-  // Serve each client connection: optional profile push, then 'G' dumps.
-  // cmd_dump() closes the client at the end, so the next connection begins a
-  // fresh session.
+  // Serve each WiFi client connection: optional profile push / config, then G/R/X.
   if (wifi_transport_client_available()) {
-    serve_session();
+    serve_session(&g_wifi_link, false);
     announced = false;
   }
 
   delay(5);
 }
 
+// ---- Auto-clock calibration (pure ladder in clock_cal.h) ----
+static bool cal_read_page0(void *, int clock_hz, uint8_t *buf, size_t len) {
+  if (nand_set_clock(clock_hz) != ESP_OK) return false;
+  if (is_nor()) {
+    nor_read(0, buf, (int)len);
+  } else {
+    nand_page_read_to_cache(0);
+    if (!nand_wait_ready()) return false;
+    nand_read_cache_single(buf, (int)len);
+  }
+  return true;
+}
+
+static void auto_calibrate_clock() {
+  static const int ladder[] = {1000000, 2000000, 4000000, 10000000, 20000000, 40000000};
+  const uint8_t n_steps = (uint8_t)(sizeof(ladder) / sizeof(ladder[0]));
+  if (chip_family_is_eeprom(cur_family())) {
+    Serial.println("  [!] Auto-calibration applies to SPI NAND/NOR only");
+    return;
+  }
+  size_t len = (size_t)cfg_page_size;
+  if (len == 0 || len > MAX_PAGE_SIZE) len = 256;
+  uint8_t *ref = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_DMA);
+  uint8_t *a   = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_DMA);
+  uint8_t *b   = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_DMA);
+  if (!ref || !a || !b) {
+    Serial.println("  [!] Not enough DMA memory for clock calibration");
+    free(ref); free(a); free(b);
+    return;
+  }
+  int prev_hz = cfg_spi_clock_hz;
+  if (is_nor()) nor_apply_profile(&g_active);
+  else {
+    nand_apply_profile(&g_active);
+    nand_set_plane_config(cfg_planes, cfg_page_addr_bits, cfg_page_size - cfg_spare_size);
+  }
+  clock_cal_result_t res;
+  bool ok = clock_cal_run(cal_read_page0, NULL, ladder, n_steps, ref, a, b, len, &res);
+  for (uint8_t i = 0; i < res.steps_tested; i++) {
+    bool pass = (res.passed_mask & (1u << i)) != 0;
+    Serial.printf("    %2d MHz: %s\n", ladder[i] / 1000000, pass ? "PASS" : "FAIL");
+  }
+  if (!ok) {
+    Serial.println("  [!] Even 1 MHz was unstable — check wiring, power, and decoupling cap.");
+    nand_set_clock(prev_hz);
+  } else {
+    cfg_spi_clock_hz = res.best_hz;
+    nand_set_clock(cfg_spi_clock_hz);
+    Serial.printf("  [+] Selected fastest stable SPI clock: %d Hz\n", cfg_spi_clock_hz);
+  }
+  free(ref); free(a); free(b);
+}
+
 // ---- Dump Command ----
 void cmd_dump(bool verify) {
+  dump_plan_t plan = {};
+  plan.mode = DUMP_FULL;
+  cmd_dump_plan(verify, &plan, &g_wifi_link, false);
+}
+
+#define QLOG(...) do { if (!quiet) Serial.printf(__VA_ARGS__); } while (0)
+
+void cmd_dump_plan(bool verify, const dump_plan_t *plan,
+                   const link_transport_t *link, bool quiet) {
   bool nor = is_nor();
   bool ee = chip_family_is_eeprom(g_active.family);
   bool linear = nor || ee;      // one flat array read in units: no spare, ECC or BBM
-  Serial.printf("[*] Starting full %s dump...\n", family_name(g_active.family));
 
-  uint32_t total_pages = (uint32_t)cfg_total_blocks * cfg_pages_per_block;
+  uint32_t chip_pages = (uint32_t)cfg_total_blocks * cfg_pages_per_block;
+  uint32_t total_pages = (plan->mode == DUMP_FULL) ? chip_pages : plan->count;
   uint32_t total_bytes = total_pages * (uint32_t)cfg_page_size;
+  const char *mode_lbl = (plan->mode == DUMP_RANGE) ? "range "
+                       : (plan->mode == DUMP_LIST)  ? "reread " : "full ";
+  QLOG("[*] Starting %s%s dump (%u pages) via %s...\n",
+       mode_lbl, family_name(g_active.family), (unsigned)total_pages, link->name);
 
-  // Each dump is a new read session: quad gets another chance even if the last
-  // dump fell back to single.
   if (nor) nor_set_read_mode(cfg_read_mode);
   else if (!ee) nand_set_read_mode(cfg_read_mode);
 
-  // Each SPI DMA read lands in a page-sized DMA-capable scratch buffer; completed
-  // page-frames (data + 4-byte CRC seal) are copied into a larger batch buffer and
-  // flushed to TCP in ONE write every `batch` pages. Batching cuts per-write
-  // overhead; the batch size is the menu knob, clamped to what this board's free
-  // heap can hold — computed at runtime, so the same binary self-sizes on any
-  // ESP32 variant.
   size_t frame_size = (size_t)cfg_page_size + 4;
   int batch = sys_recommend_batch_pages(ESP.getFreeHeap(), frame_size, CONFIG_BATCH_MAX);
   if (cfg_batch_pages < batch) batch = cfg_batch_pages;
   if (batch < 1) batch = 1;
 
-  uint8_t *scratch   = (uint8_t *)heap_caps_malloc(frame_size, MALLOC_CAP_DMA);
-  uint8_t *batch_buf = (uint8_t *)malloc((size_t)batch * frame_size);
-  while (!batch_buf && batch > 1) {           // back off if the heap can't hold it
-    batch /= 2;
-    batch_buf = (uint8_t *)malloc((size_t)batch * frame_size);
+  uint8_t *scratch = (uint8_t *)heap_caps_malloc(frame_size, MALLOC_CAP_DMA);
+  dump_pipe_esp_t pipe;
+  bool use_pipe = false;
+  uint8_t *batch_buf = NULL;
+  uint8_t *cur_slot = NULL;
+
+  if (scratch) {
+    // Prefer dual-core ping-pong sender (overlaps SPI reads with transport writes).
+    if (dump_pipe_esp_start(&pipe, link, (size_t)batch * frame_size)) {
+      use_pipe = true;
+      cur_slot = dump_pipe_esp_acquire(&pipe);
+    } else {
+      batch_buf = (uint8_t *)malloc((size_t)batch * frame_size);
+      while (!batch_buf && batch > 1) {
+        batch /= 2;
+        batch_buf = (uint8_t *)malloc((size_t)batch * frame_size);
+      }
+      cur_slot = batch_buf;
+    }
   }
-  if (!scratch || !batch_buf) {
-    Serial.println("[!] Buffer alloc failed!");
+  if (!scratch || !cur_slot) {
+    QLOG("[!] Buffer alloc failed!\n");
+    if (use_pipe) dump_pipe_esp_finish(&pipe);
     free(scratch); free(batch_buf);
     return;
   }
   if (batch != cfg_batch_pages)
-    Serial.printf("[*] Batch clamped to %d pages/write (memory).\n", batch);
-  Serial.printf("[*] Streaming %d page(s)/write, frame %u B.\n", batch, (unsigned)frame_size);
+    QLOG("[*] Batch clamped to %d pages/write (memory).\n", batch);
+  QLOG("[*] Streaming %d page(s)/write (%s), frame %u B.\n",
+       batch, use_pipe ? "dual-core ping-pong" : "single-buf", (unsigned)frame_size);
 
   // ---- Send the 32-byte geometry header so the PC self-configures ----
   dump_geometry_t geo = {0};
@@ -1016,158 +1225,172 @@ void cmd_dump(bool verify) {
             | (g_active.family == CHIP_FAMILY_I2C_EEPROM ? DUMP_FLAG_I2C : 0);
   uint8_t hdr[DUMP_HEADER_SIZE];
   dump_header_pack(hdr, &geo);
-  if (wifi_transport_send(hdr, sizeof(hdr)) != sizeof(hdr)) {
-    Serial.println("[!] Client dropped during header; aborting dump.");
-    wifi_transport_close();
+  if (link->write(link->ctx, hdr, sizeof(hdr)) != sizeof(hdr)) {
+    QLOG("[!] Client dropped during header; aborting dump.\n");
+    if (use_pipe) dump_pipe_esp_finish(&pipe);
+    link->close(link->ctx);
     free(scratch); free(batch_buf);
     return;
   }
 
   unsigned long startTime = millis();
   uint32_t pagesDone = 0, retryCount = 0, failedPages = 0;
-  uint32_t eccUncorrectable = 0, eccRefresh = 0;   // meaningful only when ECC is on
+  uint32_t eccUncorrectable = 0, eccRefresh = 0;
   uint32_t singleRescued = 0, badBlocks = 0;
+  int lastBlock = -1;
   bool blockMarkedBad = false;
-  int fill = 0;   // page-frames currently held in batch_buf
+  int fill = 0;
 
   bool aborted = false;
-  if (nor) nor_begin();   // 4-byte mode on B7h parts, undone by nor_end below
-  for (int block = 0; block < cfg_total_blocks && !aborted; block++) {
-    blockMarkedBad = false;
-    for (int page = 0; page < cfg_pages_per_block; page++) {
-      uint32_t row = nand_row_addr(block, page, cfg_page_addr_bits);
+  if (nor) nor_begin();
+  for (uint32_t idx = 0; idx < total_pages && !aborted; idx++) {
+    uint32_t pnum = (plan->mode == DUMP_FULL)  ? idx
+                  : (plan->mode == DUMP_RANGE) ? (plan->start_page + idx)
+                                               : plan->pages[idx];
+    int block = (int)(pnum / (uint32_t)cfg_pages_per_block);
+    int page  = (int)(pnum % (uint32_t)cfg_pages_per_block);
+    if (block != lastBlock) {
+      lastBlock = block;
+      blockMarkedBad = false;
+    }
+    uint32_t row = nand_row_addr(block, page, cfg_page_addr_bits);
 
-      if (ee) {
-        // A serial EEPROM is one linear array too, read in units of page_size.
-        uint32_t addr = (uint32_t)pagesDone * (uint32_t)cfg_page_size;
-        if (verify) {
-          if (eeprom_read_verified(addr, scratch, cfg_page_size, cfg_max_retries,
-                                   &retryCount) == NAND_PAGE_UNSTABLE)
-            failedPages++;
-        } else if (!eeprom_read(addr, scratch, cfg_page_size)) {
+    if (ee) {
+      uint32_t addr = pnum * (uint32_t)cfg_page_size;
+      if (verify) {
+        if (eeprom_read_verified(addr, scratch, cfg_page_size, cfg_max_retries,
+                                 &retryCount) == NAND_PAGE_UNSTABLE)
           failedPages++;
-        }
-      } else if (nor) {
-        // SPI NOR is one linear array: a "page" here is one read unit.
-        uint32_t addr = (uint32_t)pagesDone * (uint32_t)cfg_page_size;
-        if (verify) {
-          nand_page_result_t r = nor_read_verified(addr, scratch, cfg_page_size,
-                                                   cfg_max_retries, &retryCount);
-          if (r == NAND_PAGE_UNSTABLE) failedPages++;
-          else if (r == NAND_PAGE_OK_SINGLE) singleRescued++;
-        } else {
-          nor_read(addr, scratch, cfg_page_size);
-        }
-      } else if (verify) {
-        nand_page_result_t r = nand_read_page_verified(row, scratch, cfg_page_size,
-                                                       cfg_max_retries, &retryCount);
+      } else if (!eeprom_read(addr, scratch, cfg_page_size)) {
+        failedPages++;
+      }
+    } else if (nor) {
+      uint32_t addr = pnum * (uint32_t)cfg_page_size;
+      if (verify) {
+        nand_page_result_t r = nor_read_verified(addr, scratch, cfg_page_size,
+                                                 cfg_max_retries, &retryCount);
         if (r == NAND_PAGE_UNSTABLE) failedPages++;
         else if (r == NAND_PAGE_OK_SINGLE) singleRescued++;
       } else {
-        nand_page_read_to_cache(row);
-        nand_wait_ready();
-        nand_read_cache(scratch, cfg_page_size);
+        nor_read(addr, scratch, cfg_page_size);
       }
+    } else if (verify) {
+      nand_page_result_t r = nand_read_page_verified(row, scratch, cfg_page_size,
+                                                     cfg_max_retries, &retryCount);
+      if (r == NAND_PAGE_UNSTABLE) failedPages++;
+      else if (r == NAND_PAGE_OK_SINGLE) singleRescued++;
+    } else {
+      nand_page_read_to_cache(row);
+      nand_wait_ready();
+      nand_read_cache(scratch, cfg_page_size);
+    }
 
-      // Factory bad-block marker: where, how wide and which polarity come from
-      // the profile's bbm fields. Only meaningful on a raw (ECC off) read.
-      if (!linear && !cfg_ecc_on && !blockMarkedBad &&
-          nand_profile_is_bbm_page(&g_active, page, cfg_pages_per_block) &&
-          nand_profile_marker_bad(&g_active, scratch, cfg_page_size, cfg_spare_size)) {
-        blockMarkedBad = true;
-        badBlocks++;
-        if (badBlocks <= 20) Serial.printf("[BBM] block %d is marked bad\n", block);
+    if (!linear && !cfg_ecc_on && !blockMarkedBad &&
+        nand_profile_is_bbm_page(&g_active, page, cfg_pages_per_block) &&
+        nand_profile_marker_bad(&g_active, scratch, cfg_page_size, cfg_spare_size)) {
+      blockMarkedBad = true;
+      badBlocks++;
+      if (badBlocks <= 20) QLOG("[BBM] block %d is marked bad\n", block);
+    }
+
+    if (cfg_ecc_on && !linear) {
+      nand_ecc_sev_t sev = nand_profile_ecc_severity(&g_active, nand_get_status());
+      if (sev == NAND_ECC_UNCORRECTABLE) {
+        eccUncorrectable++;
+        if (eccUncorrectable <= 20)
+          QLOG("[ECC] UNCORRECTABLE page %u (block %d, page %d)\n",
+               (unsigned)pnum, block, page);
+      } else if (sev == NAND_ECC_CORRECTED_REFRESH) {
+        eccRefresh++;
       }
+    }
 
-      // With ECC on, the chip corrects what it can and reports the outcome in
-      // its status register. A CRC over corrected-or-not data can't reveal an
-      // uncorrectable page, so surface it here — otherwise a damaged page passes
-      // silently. The field and its meaning are vendor-specific, so the decode
-      // is the profile's ecc_map. (The status is only valid with ECC enabled.)
-      if (cfg_ecc_on && !linear) {
-        nand_ecc_sev_t sev = nand_profile_ecc_severity(&g_active, nand_get_status());
-        if (sev == NAND_ECC_UNCORRECTABLE) {
-          eccUncorrectable++;
-          if (eccUncorrectable <= 20)
-            Serial.printf("[ECC] UNCORRECTABLE page %u (block %d, page %d)\n",
-                          pagesDone, block, page);
-        } else if (sev == NAND_ECC_CORRECTED_REFRESH) {
-          eccRefresh++;
+    uint32_t crc = dump_crc32(scratch, cfg_page_size);
+    scratch[cfg_page_size + 0] = (uint8_t)crc;
+    scratch[cfg_page_size + 1] = (uint8_t)(crc >> 8);
+    scratch[cfg_page_size + 2] = (uint8_t)(crc >> 16);
+    scratch[cfg_page_size + 3] = (uint8_t)(crc >> 24);
+
+    memcpy(cur_slot + (size_t)fill * frame_size, scratch, frame_size);
+    fill++;
+    pagesDone++;
+
+    if (fill == batch) {
+      size_t n = (size_t)fill * frame_size;
+      if (use_pipe) {
+        if (!dump_pipe_esp_submit(&pipe, n)) {
+          aborted = true;
+          break;
         }
-      }
-
-      // Seal the page: CRC32 over the data, appended little-endian. The PC
-      // re-checks it, so ESP->PC corruption or truncation is caught and pinned
-      // to this page instead of passing silently.
-      uint32_t crc = dump_crc32(scratch, cfg_page_size);
-      scratch[cfg_page_size + 0] = (uint8_t)crc;
-      scratch[cfg_page_size + 1] = (uint8_t)(crc >> 8);
-      scratch[cfg_page_size + 2] = (uint8_t)(crc >> 16);
-      scratch[cfg_page_size + 3] = (uint8_t)(crc >> 24);
-
-      memcpy(batch_buf + (size_t)fill * frame_size, scratch, frame_size);
-      fill++;
-      pagesDone++;
-
-      if (fill == batch) {
-        size_t n = (size_t)fill * frame_size;
-        if (wifi_transport_send(batch_buf, n) != n) {
-          Serial.printf("[!] Send failed near page %u (client gone?); aborting.\n", pagesDone);
+        fill = 0;
+        if (idx + 1 < total_pages) {
+          cur_slot = dump_pipe_esp_acquire(&pipe);
+          if (!cur_slot) { aborted = true; break; }
+        }
+      } else {
+        if (link->write(link->ctx, cur_slot, n) != n) {
+          QLOG("[!] Send failed near page %u (client gone?); aborting.\n", (unsigned)pagesDone);
           aborted = true;
           break;
         }
         fill = 0;
       }
+    }
 
-      if (pagesDone % 1024 == 0) {
-        float mb = (float)pagesDone * cfg_page_size / (1024.0 * 1024.0);
-        float pct = (float)pagesDone / total_pages * 100.0;
-        unsigned long el = (millis() - startTime) / 1000;
-        float speed = el > 0 ? mb / el : 0;
-        Serial.printf("[>] %u/%u (%.1f MB %.1f%%) %.2f MB/s retries:%u\n",
-                      pagesDone, total_pages, mb, pct, speed, retryCount);
-      }
+    if (pagesDone % 1024 == 0) {
+      float mb = (float)pagesDone * cfg_page_size / (1024.0 * 1024.0);
+      float pct = (float)pagesDone / total_pages * 100.0;
+      unsigned long el = (millis() - startTime) / 1000;
+      float speed = el > 0 ? mb / el : 0;
+      QLOG("[>] %u/%u (%.1f MB %.1f%%) %.2f MB/s retries:%u\n",
+           (unsigned)pagesDone, (unsigned)total_pages, mb, pct, speed, (unsigned)retryCount);
     }
   }
 
   if (nor) nor_end();
 
-  // Flush the final partial batch.
   if (!aborted && fill > 0) {
     size_t n = (size_t)fill * frame_size;
-    if (wifi_transport_send(batch_buf, n) != n) {
-      Serial.println("[!] Send failed on final flush; aborting.");
+    if (use_pipe) {
+      if (!dump_pipe_esp_submit(&pipe, n)) aborted = true;
+    } else if (link->write(link->ctx, cur_slot, n) != n) {
+      QLOG("[!] Send failed on final flush; aborting.\n");
       aborted = true;
     }
   }
 
-  wifi_transport_close();
+  if (use_pipe) {
+    if (!dump_pipe_esp_finish(&pipe)) aborted = true;
+  }
+
+  link->close(link->ctx);
   free(scratch);
   free(batch_buf);
 
   if (aborted) {
-    Serial.printf("[!] Dump aborted after %u/%u pages (client disconnected).\n",
-                  pagesDone, total_pages);
+    QLOG("[!] Dump aborted after %u/%u pages (client disconnected).\n",
+         (unsigned)pagesDone, (unsigned)total_pages);
     return;
   }
 
   unsigned long elapsed = (millis() - startTime) / 1000;
   float totalMB = total_bytes / (1024.0 * 1024.0);
-  Serial.printf("\n[+] Dump complete!\n");
-  Serial.printf("[+] %.1f MB in %lu sec (%.2f MB/s)\n",
-                totalMB, elapsed, elapsed > 0 ? totalMB / elapsed : 0);
-  Serial.printf("[+] Retries: %u | Failed pages: %u\n", retryCount, failedPages);
+  QLOG("\n[+] Dump complete!\n");
+  QLOG("[+] %.1f MB in %lu sec (%.2f MB/s)\n",
+       totalMB, elapsed, elapsed > 0 ? totalMB / elapsed : 0);
+  QLOG("[+] Retries: %u | Failed pages: %u\n", (unsigned)retryCount, (unsigned)failedPages);
   if (singleRescued)
-    Serial.printf("[+] Quad fallback: %u page(s) re-read single%s\n", singleRescued,
-                  (nor ? nor_get_read_mode() : nand_get_read_mode()) == NAND_READ_SINGLE &&
-                  cfg_read_mode == NAND_READ_QUAD
-                      ? "; the rest of the dump ran single" : "");
+    QLOG("[+] Quad fallback: %u page(s) re-read single%s\n", (unsigned)singleRescued,
+         (nor ? nor_get_read_mode() : nand_get_read_mode()) == NAND_READ_SINGLE &&
+         cfg_read_mode == NAND_READ_QUAD
+             ? "; the rest of the dump ran single" : "");
   if (!cfg_ecc_on && !linear)
-    Serial.printf("[+] Bad-block markers (%s): %u block(s)\n", g_active.name, badBlocks);
+    QLOG("[+] Bad-block markers (%s): %u block(s)\n", g_active.name, (unsigned)badBlocks);
   if (cfg_ecc_on) {
-    Serial.printf("[+] ECC: %u uncorrectable, %u refresh-recommended pages\n",
-                  eccUncorrectable, eccRefresh);
+    QLOG("[+] ECC: %u uncorrectable, %u refresh-recommended pages\n",
+         (unsigned)eccUncorrectable, (unsigned)eccRefresh);
     if (eccUncorrectable > 20)
-      Serial.printf("    (only the first 20 uncorrectable pages were listed above)\n");
+      QLOG("    (only the first 20 uncorrectable pages were listed above)\n");
   }
 }
+#undef QLOG

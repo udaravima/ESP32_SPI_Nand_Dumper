@@ -28,7 +28,7 @@ void nand_seq_set_opcodes(nand_seq_t *s, uint8_t page_read, uint8_t read_cache,
 }
 
 void nand_seq_set_quad(nand_seq_t *s, bool quad) {
-  s->quad = quad;
+  s->quad_on = quad;
   s->quad_fallbacks = 0;
 }
 
@@ -66,12 +66,12 @@ nand_page_result_t nand_seq_read_verified(nand_seq_t *s, uint32_t row, uint8_t *
                                           uint32_t *retry_count) {
   nand_seq_page_read(s, row);
   if (s->bus.wait_ready) s->bus.wait_ready(s->bus.ctx);
-  if (settle(s, buf, scratch, len, max_retries, s->quad, retry_count)) return NAND_PAGE_OK;
-  if (!s->quad) return NAND_PAGE_UNSTABLE;
+  if (settle(s, buf, scratch, len, max_retries, s->quad_on, retry_count)) return NAND_PAGE_OK;
+  if (!s->quad_on) return NAND_PAGE_UNSTABLE;
 
   // Quad never settled. The cache still holds the page, so re-read it single.
   if (!settle(s, buf, scratch, len, max_retries, false, retry_count))
     return NAND_PAGE_UNSTABLE;
-  if (++s->quad_fallbacks >= NAND_QUAD_FALLBACK_LIMIT) s->quad = false;
+  if (++s->quad_fallbacks >= NAND_QUAD_FALLBACK_LIMIT) s->quad_on = false;
   return NAND_PAGE_OK_SINGLE;
 }

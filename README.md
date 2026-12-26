@@ -79,13 +79,21 @@ Change any field, toggle **[E]** for ECC (default OFF/raw), press **S** to start
 Pass the IP printed in the serial monitor (remembered in `dump.config.json` after the first run):
 
 ```bash
-python3 dump.py --ip 192.168.1.42   # first time
-python3 dump.py                     # thereafter
+python3 dump.py --ip esp-dumper.local      # mDNS or IP (first time)
+python3 dump.py                            # thereafter
+python3 dump.py --serial /dev/ttyACM0      # direct USB-CDC / serial binary mode (no WiFi)
+python3 dump.py --start-page 0 --pages 64  # surgical range read ('R')
+python3 dump.py --fix-badpages target/nand_raw_dump_*.bin  # heal only .badpages.json ('X')
 ```
 
 It reads the geometry header, streams to `target/nand_raw_dump_<timestamp>.bin`, and writes a `<dump>.meta.json` sidecar describing the geometry and ECC state.
 
-### 4. Post-process
+### 4. Post-process & triage
+
+```bash
+python3 verify_dump.py target/nand_raw_dump_*.bin --triage
+python3 tools/triage_dump.py target/nand_raw_dump_*.bin
+```
 
 Strip spare/OOB to a mountable main-area image, using geometry from the sidecar:
 

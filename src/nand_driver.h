@@ -5,6 +5,7 @@
 #include "driver/spi_master.h"
 #include "nand_profile.h"   // active_profile_t, nand_read_mode_t
 #include "nand_seq.h"       // nand_page_result_t
+#include "onfi.h"           // onfi_info_t
 #include "board_pins.h"
 
 #define NAND_STATUS_OIP          0x01
@@ -37,6 +38,9 @@ void      nand_set_feature(uint8_t addr, uint8_t value);
 void      nand_set_ecc(bool on);
 uint8_t   nand_get_status(void);              // raw status register; decode with the profile
 void      nand_read_id(uint8_t id[3]);        // mfr, dev, dev2 (third byte for disambiguation)
+// Read the ONFI parameter page via temporary B0h OTP/CFG enable (strictly
+// read-only; restores B0h before returning). Returns false if no valid ONFI.
+bool      nand_probe_onfi(onfi_info_t *out);
 // Multi-plane geometry: page reads remember the row's plane and the next
 // cache read selects it. planes = 1 (the default) keeps column 0.
 void      nand_set_plane_config(uint8_t planes, uint8_t page_addr_bits, uint32_t main_size);
@@ -55,6 +59,9 @@ nand_read_mode_t nand_get_read_mode(void);
 // SPI NOR driver's transport; see nor_driver.h).
 void      nand_spi_xfer(uint8_t cmd, uint32_t addr, uint8_t addr_bits, uint8_t dummy_bits,
                         uint8_t *rx, int rx_len, bool quad);
+// Arbitrary half-duplex SPI transaction (tx_len bytes out, then rx_len bytes
+// back) for the read-only serprog bridge.
+bool      nand_spi_raw_op(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len);
 void      nand_set_read_mode(nand_read_mode_t m);
 
 #endif // NAND_DRIVER_H

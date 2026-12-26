@@ -4,9 +4,12 @@
 // mask and the SPI EEPROM status byte).
 // It lets dump.py's client talk to the firmware's own C code, not a mock.
 #include "nand_session.h"
+#include "dump_header.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#include <vector>
 
 static size_t rd(void *, uint8_t *b, size_t n, uint32_t) {
   size_t got = 0;
@@ -39,6 +42,10 @@ int main(int argc, char **argv) {
   s.active = &active;
   s.max_page_size = 8192;
   s.timeout_ms = 100;
+  s.rt_cfg.spi_clock_hz = 1000000;
+  s.rt_cfg.flags = NAND_CFG_FLAG_VERIFY;
+  s.rt_cfg.max_retries = 5;
+  s.rt_cfg.batch_pages = 4;
   nand_session_begin(&s);
   nand_link_t l = {rd, wr, NULL};
   uint8_t c;
@@ -48,10 +55,39 @@ int main(int argc, char **argv) {
         active = s.armed;
         s.chip_state = NAND_CHIP_PUSHED;
         break;
+      case NAND_SESS_CFG:
+        break;
       case NAND_SESS_GO:
         // Stand-in for the dump: the active profile's name, NUL-padded.
         wr(NULL, (const uint8_t *)active.name, sizeof(active.name));
         return 0;
+      case NAND_SESS_RANGE:
+      case NAND_SESS_REREAD: {
+        uint32_t count = (c == NAND_CMD_RANGE) ? s.range_count : s.reread_count;
+        dump_geometry_t geo = {};
+        geo.page_size = 16;
+        geo.spare_size = 0;
+        geo.pages_per_block = (uint16_t)active.pages_per_block;
+        geo.total_blocks = (uint16_t)active.total_blocks;
+        geo.total_pages = count;
+        geo.total_bytes = count * 16u;
+        geo.flags = DUMP_FLAG_PAGECRC;
+        uint8_t hdr[DUMP_HEADER_SIZE];
+        dump_header_pack(hdr, &geo);
+        wr(NULL, hdr, sizeof(hdr));
+        for (uint32_t i = 0; i < count; i++) {
+          uint32_t pnum = (c == NAND_CMD_RANGE) ? (s.range_start + i) : s.reread_pages[i];
+          uint8_t page[20];
+          for (int b = 0; b < 16; b++) page[b] = (uint8_t)((pnum * 31u + (uint32_t)b) & 0xFFu);
+          uint32_t crc = dump_crc32(page, 16);
+          page[16] = (uint8_t)crc;
+          page[17] = (uint8_t)(crc >> 8);
+          page[18] = (uint8_t)(crc >> 16);
+          page[19] = (uint8_t)(crc >> 24);
+          wr(NULL, page, sizeof(page));
+        }
+        return 0;
+      }
       case NAND_SESS_CLOSE:
         return 1;
       default:

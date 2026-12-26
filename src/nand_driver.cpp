@@ -197,13 +197,13 @@ void nand_read_cache_quad(uint8_t *buf, int len) {
 }
 
 void nand_read_cache(uint8_t *buf, int len) {
-  nand_seq_read_cache(&s_seq, buf, len, s_seq.quad);
+  nand_seq_read_cache(&s_seq, buf, len, s_seq.quad_on);
 }
 
 nand_page_result_t nand_read_page_verified(uint32_t row_addr, uint8_t *buf, int page_size,
                                            int max_retries, uint32_t *retry_count) {
   uint32_t before = retry_count ? *retry_count : 0;
-  bool was_quad = s_seq.quad;
+  bool was_quad = s_seq.quad_on;
   nand_page_result_t r = nand_seq_read_verified(&s_seq, row_addr, buf, s_verify_buf,
                                                 page_size, max_retries, retry_count);
   if (retry_count && *retry_count != before)
@@ -212,7 +212,7 @@ nand_page_result_t nand_read_page_verified(uint32_t row_addr, uint8_t *buf, int 
   if (r == NAND_PAGE_OK_SINGLE)
     Serial.printf("[!] Quad read unstable at row 0x%06X; recovered with a single read\n",
                   (unsigned)row_addr);
-  if (was_quad && !s_seq.quad)
+  if (was_quad && !s_seq.quad_on)
     Serial.printf("[!] %u pages needed the single fallback; reading the rest single x1\n",
                   (unsigned)s_seq.quad_fallbacks);
   return r;
@@ -232,7 +232,7 @@ bool nand_quad_selftest(uint32_t probe_row, int page_size) {
 
 uint32_t nand_quad_fallbacks(void) { return s_seq.quad_fallbacks; }
 nand_read_mode_t nand_get_read_mode(void) {
-  return s_seq.quad ? NAND_READ_QUAD : NAND_READ_SINGLE;
+  return s_seq.quad_on ? NAND_READ_QUAD : NAND_READ_SINGLE;
 }
 void nand_set_read_mode(nand_read_mode_t m) { nand_seq_set_quad(&s_seq, m == NAND_READ_QUAD); }
 
@@ -246,4 +246,65 @@ void nand_read_id(uint8_t id[3]) {
 
 uint8_t nand_get_status(void) {
   return nand_get_feature(s_status_addr);
+}
+
+// Read 3x 256-byte ONFI parameter page copies from row 0x01 after enabling
+// the configuration register's OTP/CFG_EN bit (0x40), then unconditionally
+// restore the original configuration register value.
+bool nand_probe_onfi(onfi_info_t *out) {
+  if (!s_spi || !out) return false;
+  uint8_t saved_cfg = nand_get_feature(s_cfg_addr);
+  nand_set_feature(s_cfg_addr, (uint8_t)(saved_cfg | 0x40));
+
+  const int len = ONFI_PAGE_SIZE * ONFI_COPIES;
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_DMA);
+  bool ok = false;
+  if (buf) {
+    uint16_t saved_col = s_seq.cache_col;
+    nand_seq_page_read(&s_seq, 0x01);
+    if (nand_wait_ready()) {
+      s_seq.cache_col = 0;
+      nand_seq_read_cache(&s_seq, buf, len, false);
+      ok = onfi_parse_copies(buf, len, out);
+    }
+    s_seq.cache_col = saved_col;
+    free(buf);
+  }
+
+  nand_set_feature(s_cfg_addr, saved_cfg);
+  return ok;
+}
+
+// Arbitrary half-duplex SPI operation for serprog (tx bytes then rx bytes).
+// Uses command_bits=0, address_bits=0 via SPI_TRANS_VARIABLE_CMD/ADDR so any
+// opcode+address sequence fits cleanly.
+bool nand_spi_raw_op(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
+  if (!s_spi) return false;
+  if (tx_len == 0 && rx_len == 0) return true;
+  if (tx_len > 0 && !tx) return false;
+  if (rx_len > 0 && !rx) return false;
+
+  uint8_t *dma_tx = tx_len ? (uint8_t *)heap_caps_malloc(tx_len, MALLOC_CAP_DMA) : NULL;
+  uint8_t *dma_rx = rx_len ? (uint8_t *)heap_caps_malloc(rx_len, MALLOC_CAP_DMA) : NULL;
+  if ((tx_len && !dma_tx) || (rx_len && !dma_rx)) {
+    free(dma_tx);
+    free(dma_rx);
+    return false;
+  }
+  if (tx_len) memcpy(dma_tx, tx, tx_len);
+
+  spi_transaction_ext_t t = {};
+  t.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
+  t.command_bits = 0;
+  t.address_bits = 0;
+  t.base.length = tx_len * 8;
+  t.base.tx_buffer = dma_tx;
+  t.base.rxlength = rx_len * 8;
+  t.base.rx_buffer = dma_rx;
+
+  esp_err_t ret = spi_device_polling_transmit(s_spi, (spi_transaction_t *)&t);
+  if (ret == ESP_OK && rx_len) memcpy(rx, dma_rx, rx_len);
+  free(dma_tx);
+  free(dma_rx);
+  return ret == ESP_OK;
 }

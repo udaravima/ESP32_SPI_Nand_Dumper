@@ -32,8 +32,10 @@
 // Pure and Arduino-free: the transport is two callbacks, so the native tests
 // drive the whole session from a byte buffer.
 
-#define NAND_SESSION_VER      3      // v2: SPI NOR ID view + family in I/P replies
+#define NAND_SESSION_VER      5      // v2: SPI NOR ID view + family in I/P replies
                                      // v3: EEPROM presence (I2C ACK scan, SPI RDSR)
+                                     // v4: 'R' range read, 'X' selective page re-read
+                                     // v5: 'C' headless runtime config query/update
 #define NAND_RESP_MAGIC       "NRSP"
 #define NAND_RESP_HDR_SIZE    8      // magic + cmd + status + len
 #define NAND_RESP_MAX_PAYLOAD 64
@@ -41,10 +43,32 @@
                                      // v3 40: + I2C ACK mask, SPI EEPROM status
 #define NAND_ECHO_SIZE        53     // v1 was 52: + profile family
 
-#define NAND_CMD_INFO 'I'
-#define NAND_CMD_PUSH 'P'
-#define NAND_CMD_ARM  'A'
-#define NAND_CMD_GO   'G'
+#define NAND_CMD_INFO   'I'
+#define NAND_CMD_PUSH   'P'
+#define NAND_CMD_ARM    'A'
+#define NAND_CMD_GO     'G'
+#define NAND_CMD_RANGE  'R'   // <start u32 LE> <count u32 LE> -> NANDMP stream slice
+#define NAND_CMD_REREAD 'X'   // <count u16 LE> <page u32 LE>... -> NANDMP sparse pages
+#define NAND_CMD_CFG    'C'   // <12B cfg+mask> -> NRSP 12B active cfg
+#define NAND_REREAD_MAX 64
+
+#define NAND_CFG_PAYLOAD_SIZE 12
+#define NAND_CFG_FLAG_ECC     (1u << 0)
+#define NAND_CFG_FLAG_QUAD    (1u << 1)
+#define NAND_CFG_FLAG_VERIFY  (1u << 2)
+#define NAND_CFG_MASK_CLOCK   (1u << 0)
+#define NAND_CFG_MASK_ECC     (1u << 1)
+#define NAND_CFG_MASK_QUAD    (1u << 2)
+#define NAND_CFG_MASK_VERIFY  (1u << 3)
+#define NAND_CFG_MASK_RETRIES (1u << 4)
+#define NAND_CFG_MASK_BATCH   (1u << 5)
+
+typedef struct {
+  uint32_t spi_clock_hz;
+  uint8_t  flags;        // NAND_CFG_FLAG_*
+  uint8_t  max_retries;
+  uint8_t  batch_pages;
+} nand_rt_cfg_t;
 
 // How the detected chip got its active profile (the 'I' reply's state byte).
 typedef enum {
@@ -81,12 +105,21 @@ typedef struct {
   bool     has_staged;
   uint32_t staged_crc;                // CRC32 trailer of the staged blob
   active_profile_t armed;             // valid when nand_session_handle returns ARMED
+  // Valid when nand_session_handle returns NAND_SESS_RANGE / NAND_SESS_REREAD.
+  uint32_t range_start, range_count;
+  uint16_t reread_count;
+  uint32_t reread_pages[NAND_REREAD_MAX];
+  // Active runtime config (mirrored to/from host by 'C').
+  nand_rt_cfg_t rt_cfg;
 } nand_session_t;
 
 typedef enum {
   NAND_SESS_MORE = 0,   // keep reading commands
   NAND_SESS_ARMED,      // s->armed must become the active profile, then MORE
-  NAND_SESS_GO,         // run the dump on the active profile
+  NAND_SESS_GO,         // run the full dump on the active profile
+  NAND_SESS_RANGE,      // stream s->range_count pages starting at s->range_start
+  NAND_SESS_REREAD,     // stream s->reread_count pages listed in s->reread_pages
+  NAND_SESS_CFG,        // s->rt_cfg was updated by host; apply it, then MORE
   NAND_SESS_CLOSE,      // drop the connection (the link can't be trusted to resync)
 } nand_sess_action_t;
 

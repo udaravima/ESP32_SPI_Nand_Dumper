@@ -1,5 +1,6 @@
 #include "wifi_transport.h"
 #include <Arduino.h>
+#include <ESPmDNS.h>
 
 static WiFiServer *s_server = NULL;
 static WiFiClient s_client;
@@ -23,6 +24,13 @@ bool wifi_transport_init(const wifi_transport_config_t *config) {
   }
 
   Serial.printf("\n[+] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+
+  if (MDNS.begin("esp-dumper")) {
+    MDNS.addService("nanddumper", "tcp", s_port);
+    Serial.println("[+] mDNS responder started: esp-dumper.local");
+  } else {
+    Serial.println("[~] mDNS start failed (continuing with IP only)");
+  }
 
   s_server = new WiFiServer(s_port);
   s_server->begin();
@@ -72,7 +80,21 @@ size_t wifi_transport_read(uint8_t *buf, size_t n, uint32_t timeout_ms) {
 }
 
 size_t wifi_transport_send(const uint8_t *data, size_t len) {
-  return s_client.write(data, len);
+  // Bounded full-write loop so partial lwIP sends under WiFi congestion do not
+  // falsely abort a dump; bails out if disconnected or stalled for >5 seconds.
+  size_t sent = 0;
+  unsigned long last_progress = millis();
+  while (sent < len) {
+    size_t k = s_client.write(data + sent, len - sent);
+    if (k > 0) {
+      sent += k;
+      last_progress = millis();
+      continue;
+    }
+    if (!s_client.connected() || millis() - last_progress >= 5000) break;
+    delay(1);
+  }
+  return sent;
 }
 
 void wifi_transport_close() {
