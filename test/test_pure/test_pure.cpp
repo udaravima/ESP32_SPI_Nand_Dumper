@@ -4,6 +4,7 @@
 #include "dump_header.h"
 #include "config_store.h"
 #include "sys_info.h"
+#include "hat_ctrl.h"
 
 void test_row_addr_block1024_does_not_alias_zero(void) {
   // The headline bug: 1024<<6 = 65536 overflows uint16_t to 0.
@@ -108,6 +109,35 @@ void test_batch_pages_respects_cap(void) {
   TEST_ASSERT_EQUAL_INT(8, sys_recommend_batch_pages(4 * 1024 * 1024, 2180, 8));
 }
 
+void test_hat_vtgt_from_adc_mv_doubles_divider(void) {
+  TEST_ASSERT_EQUAL_UINT32(0u, hat_vtgt_from_adc_mv(0u));
+  TEST_ASSERT_EQUAL_UINT32(1800u, hat_vtgt_from_adc_mv(900u));
+  TEST_ASSERT_EQUAL_UINT32(3300u, hat_vtgt_from_adc_mv(1650u));
+}
+
+void test_hat_classify_rail_boundaries(void) {
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_OFF,   hat_classify_rail(0u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_OFF,   hat_classify_rail(399u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_FAULT, hat_classify_rail(400u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_FAULT, hat_classify_rail(1499u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_1V8,   hat_classify_rail(1500u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_1V8,   hat_classify_rail(1800u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_1V8,   hat_classify_rail(2100u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_FAULT, hat_classify_rail(2101u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_FAULT, hat_classify_rail(2899u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_3V3,   hat_classify_rail(2900u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_3V3,   hat_classify_rail(3300u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_3V3,   hat_classify_rail(3650u));
+  TEST_ASSERT_EQUAL_INT(HAT_RAIL_FAULT, hat_classify_rail(3651u));
+}
+
+void test_hat_rail_name_labels(void) {
+  TEST_ASSERT_EQUAL_STRING("OFF",   hat_rail_name(HAT_RAIL_OFF));
+  TEST_ASSERT_EQUAL_STRING("1.8V",  hat_rail_name(HAT_RAIL_1V8));
+  TEST_ASSERT_EQUAL_STRING("3.3V",  hat_rail_name(HAT_RAIL_3V3));
+  TEST_ASSERT_EQUAL_STRING("FAULT", hat_rail_name(HAT_RAIL_FAULT));
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_row_addr_block1024_does_not_alias_zero);
@@ -123,5 +153,8 @@ int main(int, char **) {
   RUN_TEST(test_config_validate_raises_too_low_clock);
   RUN_TEST(test_batch_pages_scales_with_memory);
   RUN_TEST(test_batch_pages_respects_cap);
+  RUN_TEST(test_hat_vtgt_from_adc_mv_doubles_divider);
+  RUN_TEST(test_hat_classify_rail_boundaries);
+  RUN_TEST(test_hat_rail_name_labels);
   return UNITY_END();
 }

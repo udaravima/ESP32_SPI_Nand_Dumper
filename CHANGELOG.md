@@ -6,6 +6,24 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **ESP32-S3 Super Mini Carrier v2.0 (`hardware/esp32-s3-supermini-carrier/`).**
+  74 × 42 mm KiCad 10 2-layer carrier board mounting the `ESP32-S3 FH4R2`
+  Super Mini directly on 2×9 castellated edges (15.24 mm row spacing, zero
+  bottom-pad bodge wires) with `ANTENNA_KEEPOUT` on `F.Cu`/`B.Cu`, isolated
+  `5V → 3.3V/1.8V` `AP2112K` LDOs, boot-safe `BSS138 + AO3401A` power switch
+  (`GPIO5`), `250 mA` PTC fuse, true bidirectional Quad-SPI & I2C level shifting
+  (`SN74LVC2T45DCUR` + `TXS0104EPWR` with `OE` Hi-Z when unpowered), `33 Ω`
+  damping resistors, dual `SRV05-4` ESD arrays, `V_TGT` ADC voltage divider
+  (`GPIO4`), physical `RO/RW` interlock (`GPIO6`), `2×4` header + DNP 208-mil
+  `SOIC-8` pad, 4× `M2.5` mounting holes, and JLCPCB `fab/` exports (38/38 BOM
+  ↔ CPL parity).
+- **`esp32-s3-supermini` firmware target (`platformio.ini`, `src/board_pins.h`,
+  `src/hat_ctrl*`).** Configured for 4 MB flash / 2 MB QSPI PSRAM with native
+  USB-CDC, Super Mini edge pin mapping, `V_TGT` rail telemetry & fault cut-off,
+  `[V]` 700 ms power-cycle menu action, `GPIO48` WS2812 status LED, CI matrix
+  entry, and native Unity tests.
+
 ## [4.0.0-rc.1] - 2026-12-26
 
 Pre-release milestone spanning the v4 chip database, multi-family read-only
