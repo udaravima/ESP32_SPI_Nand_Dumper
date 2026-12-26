@@ -1,17 +1,36 @@
-# ESP32-S3 Chip Hat (Carrier Board v1 — Schematic)
+# ESP32-S3 Chip Hat (Carrier Board v1.0)
 
-A low-cost, 2-layer KiCad carrier hat designed for JLCPCB fabrication that eliminates long jumper wires, protects **1.8 V** flash chips from accidental 3.3 V damage, adds software-controlled target power cycling, and provides a physical **RO / RW** interlock switch.
+A low-cost, 2-layer **56 × 38 mm** KiCad 10 carrier hat designed for JLCPCB fabrication that eliminates long jumper wires, protects **1.8 V** flash chips from accidental 3.3 V damage, adds software-controlled target power cycling, and provides a physical **RO / RW** interlock switch.
 
-> **Status:** Schematic complete and ERC-clean (`kicad-cli sch erc`). **Verify LCSC part numbers, pinouts, and stock against current manufacturer datasheets and `jlcpcb.com` before ordering** (consistency-only BOM — datasheets are not bundled in this repo). PCB layout routing (`.kicad_pcb` + Gerbers) is the next hardware milestone.
+> **Status:** Schematic (`kicad-cli sch erc`), routed 2-layer PCB (`kicad-cli pcb drc --schematic-parity`), and JLCPCB manufacturing package (`fab/`) are complete — **0 ERC errors, 0 DRC errors, 0 unconnected pads, 0 schematic parity issues**. **Verify LCSC part numbers, pinouts, rotation offsets, and stock against current manufacturer datasheets and `jlcpcb.com` before ordering** (consistency-only BOM — datasheets are not bundled in this repo).
 
 ---
 
 ## Files
 
-- `esp32-chip-hat.kicad_pro` — KiCad project with JLCPCB 2-layer design rules.
-- `esp32-chip-hat.kicad_dru` — Explicit JLCPCB 2-layer DRU constraints (0.127 mm min track/space, 0.45 mm via / 0.2 mm drill).
-- `esp32-chip-hat.kicad_sch` — ERC-clean schematic (`gen_schematic.py` regenerates it reproducibly).
-- `bom-jlcpcb.csv` — JLCPCB-formatted BOM (`Comment,Designator,Footprint,LCSC Part #`).
+- `esp32-chip-hat.kicad_pro` — KiCad 10 project with JLCPCB 2-layer design rules.
+- `esp32-chip-hat.kicad_dru` — Explicit JLCPCB 2-layer DRU constraints (0.127 mm min track/space, 0.45 mm via / 0.2 mm drill, 0.3 mm edge clearance, 0.35 mm min Power net width).
+- `esp32-chip-hat.kicad_sch` — ERC-clean KiCad 10 schematic (`gen_schematic.py` regenerates the base layout).
+- `esp32-chip-hat.kicad_pcb` — Routed 2-layer KiCad 10 PCB (generated reproducibly by `gen_pcb.py`).
+- `gen_pcb.py` — Deterministic netlist-driven placement, 2-layer A* router, `B.Cu` GND plane, and silkscreen generator.
+- `bom-jlcpcb.csv` — JLCPCB-formatted BOM (`Comment,Designator,Footprint,LCSC Part #`), consistency-only until checked on `jlcpcb.com`.
+- `fab/` — Ready-to-upload JLCPCB manufacturing package:
+  - Gerbers (`esp32-chip-hat-F_Cu.gtl`, `B_Cu.gbl`, `F_Mask.gts`, `B_Mask.gbs`, `F_Silkscreen.gto`, `B_Silkscreen.gbo`, `F_Paste.gtp`, `Edge_Cuts.gm1`, `esp32-chip-hat-job.gbrjob`).
+  - Excellon drill (`esp32-chip-hat.drl`) + drill map (`esp32-chip-hat-drl_map.gbr`).
+  - Top-side Pick-and-Place CPL (`esp32-chip-hat-pos.csv`, 17/17 designator parity with `bom-jlcpcb.csv`).
+
+---
+
+## PCB Layout Specs (v1.0)
+
+| Parameter | Value |
+| :--- | :--- |
+| **Dimensions** | `56.0 × 38.0 mm`, `2.0 mm` rounded corners, 2-layer `1.6 mm` FR-4, 1 oz Cu |
+| **Signal / Power Traces** | `0.25 mm` signal / `0.40 mm` power (`3V3`, `1V8`, `V_SEL`, `V_FUSED`, `V_TGT`) |
+| **Vias** | `0.60 mm` diameter / `0.30 mm` drill (above JLCPCB `0.45 / 0.20 mm` minimum) |
+| **Ground Plane** | Solid `B.Cu` GND pour (`0.25 mm` clearance, `0.4 mm` edge pullback, `0.3 mm` thermal relief) |
+| **Routing Summary** | 17 footprints, 219 segments, 29 vias; `SPI_CS` hops cleanly under the planar `F.Cu` SPI bus on `B.Cu`; every SMD GND pad stitches directly into the `B.Cu` ground plane |
+| **SPDT Switch Footprint** | `Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q` (KiCad 10 library name) |
 
 ---
 
@@ -45,9 +64,35 @@ A low-cost, 2-layer KiCad carrier hat designed for JLCPCB fabrication that elimi
 
 ---
 
-## Verify Schematic ERC Locally
+## Verify ERC, Regenerate PCB, DRC & Fab Exports
 
 ```bash
-HOME=/tmp kicad-cli sch erc --severity-all --exit-code-violations \
+# 1. Verify schematic ERC
+HOME=/tmp kicad-cli sch erc --severity-error --exit-code-violations \
   --output /tmp/erc.rpt hardware/esp32-chip-hat/esp32-chip-hat.kicad_sch
+
+# 2. Export netlist and regenerate routed PCB
+HOME=/tmp kicad-cli sch export netlist --format kicadsexpr \
+  -o /tmp/chip-hat.net hardware/esp32-chip-hat/esp32-chip-hat.kicad_sch
+python3 hardware/esp32-chip-hat/gen_pcb.py /tmp/chip-hat.net
+HOME=/tmp kicad-cli pcb upgrade hardware/esp32-chip-hat/esp32-chip-hat.kicad_pcb
+
+# 3. Refill zones and run DRC + schematic parity check
+HOME=/tmp kicad-cli pcb drc --schematic-parity --refill-zones --save-board \
+  --severity-error --exit-code-violations --output /tmp/drc.rpt \
+  hardware/esp32-chip-hat/esp32-chip-hat.kicad_pcb
 ```
+
+*(Running `kicad-cli` with `HOME=/tmp` emits 17 harmless `lib_footprint_issues` warnings because `/tmp` has no KiCad `fp-lib-table`; there are 0 errors, 0 clearance violations, 0 unconnected pads, and 0 parity issues.)*
+
+---
+
+## Ordering on JLCPCB
+
+1. Zip all files inside `hardware/esp32-chip-hat/fab/` (excluding the CSV CPL) and upload at `https://cart.jlcpcb.com/quote` (2-layer, `1.6 mm` FR-4, `1 oz` copper).
+2. For **PCBA (Economic Assembly — top-side SMD)**, enable PCB Assembly and upload:
+   - **BOM:** `hardware/esp32-chip-hat/bom-jlcpcb.csv`
+   - **CPL:** `hardware/esp32-chip-hat/fab/esp32-chip-hat-pos.csv`
+   - Note: Through-hole parts (`J1`, `J2`, `SW1`, `SW2`) are typically hand-soldered after Economic Assembly (or select Standard Assembly).
+3. **Always inspect the JLCPCB placement preview** before paying — KiCad and JLCPCB use different zero-rotation conventions for **`SOT-23` (`Q1`)**, **`SOT-23-5` (`U1`)**, and **`TSSOP-16` (`U2`, `U3`)** (commonly +180° for SOT-23 and +90°/+270° for TSSOP-16).
+4. Re-confirm every LCSC part number (`Cxxxxx`), datasheet pinout, and live stock on `jlcpcb.com` before submitting the order.

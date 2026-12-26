@@ -8,6 +8,6 @@ AO3401A,Q1,Package_TO_SOT_SMD:SOT-23,C15127
 10uF 10V X5R,C4,Capacitor_SMD:C_0805_2012Metric,C15850
 10k 1%,"R1,R4,R5",Resistor_SMD:R_0603_1608Metric,C25804
 100R 1%,R2,Resistor_SMD:R_0603_1608Metric,C22775
-SS12D00G3 SPDT,"SW1,SW2",Button_Switch_THT:SW_Slide_1P2T_CK_OS102011MS2Q,C128955
+SS12D00G3 SPDT,"SW1,SW2",Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q,C128955
 PinHeader 1x10 2.54mm,J1,Connector_PinHeader_2.54mm:PinHeader_1x10_P2.54mm_Vertical,C124378
 PinHeader 2x04 2.54mm,J2,Connector_PinHeader_2.54mm:PinHeader_2x04_P2.54mm_Vertical,C492401
