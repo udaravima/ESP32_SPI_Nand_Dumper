@@ -1,0 +1,18 @@
+(version 1)
+# JLCPCB 2-layer standard PCB design rules (1.6 mm FR-4, 1 oz Cu)
+
+(rule "JLCPCB_2L_min_track_clearance"
+    (constraint track_width (min 0.127mm))
+    (constraint clearance (min 0.127mm)))
+
+(rule "JLCPCB_2L_min_via"
+    (constraint via_diameter (min 0.45mm))
+    (constraint via_drill (min 0.2mm))
+    (constraint annular_width (min 0.125mm)))
+
+(rule "JLCPCB_2L_edge_clearance"
+    (constraint edge_clearance (min 0.3mm)))
+
+(rule "Power_trace_width"
+    (condition "A.NetClass == 'Power'")
+    (constraint track_width (min 0.35mm)))

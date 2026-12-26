@@ -22,6 +22,9 @@ Verified on the **Micron MT29F2G01** (2 Gbit, JEDEC `0x2C 0x24`). Adding another
 - **Quad (x4) with a self-test + automatic fallback** — a quad read is compared against a single read at boot; on mismatch it logs and falls back to single x1, so an unsupported quad setup never silently corrupts a dump.
 - **Geometry handshake** — the firmware sends a 32-byte header before the stream; `dump.py` and `ecc_stripper.py` self-configure from it, so page-size mismatches can't happen.
 - **Read verification** — each page read twice and compared, with retries.
+- **WebSerial UI (`web/`)** — zero-install browser bench for Chrome/Edge (`NBIN` over `navigator.serial`) with live progress, bad-page healing, and instant SHA-256 / entropy / signature triage.
+- **ESP32-S3 Chip Hat (`hardware/esp32-chip-hat/`)** — ERC-clean KiCad 10 carrier schematic with selectable 3.3 V / 1.8 V rails, P-FET target power switching, dual directional `SN74AXC4T774` level shifters, and physical `RO/RW` switch.
+- **Microwire `93Cxx` read-only sequencer (`src/mw_seq.*`)** — host-tested pure-C reader for `93C46..93C86` (8-bit and 16-bit).
 - **Dual-board** — `esp32dev` and `esp32-s3-devkitc-1` build targets.
 
 ## Hardware Setup

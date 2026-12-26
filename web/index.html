@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ESP32 Flash Tool — WebSerial Bench</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>ESP32 Flash Tool</h1>
+      <p class="subtitle">Zero-install WebSerial client for SPI NAND, SPI NOR &amp; serial EEPROMs</p>
+    </div>
+    <button id="btn-connect" class="primary" type="button">Connect USB-Serial</button>
+  </header>
+
+  <main>
+    <p id="status" class="status" role="status" aria-live="polite">
+      Not connected. Click <strong>Connect USB-Serial</strong> to open an <code>NBIN</code> binary session.
+    </p>
+
+    <section id="browser-warning" class="card warning" hidden>
+      <h2>WebSerial Unavailable</h2>
+      <p>This browser does not expose <code>navigator.serial</code>. Use Chrome, Edge, or Brave on desktop, or run <code>python3 dump.py --serial /dev/ttyACM0</code>.</p>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h2>Detected Chip</h2>
+        <dl class="kv">
+          <dt>Name</dt><dd id="chip-name">—</dd>
+          <dt>Family</dt><dd id="chip-family">—</dd>
+          <dt>State</dt><dd id="chip-state">—</dd>
+          <dt>ID (NAND / NOR)</dt><dd id="chip-id">—</dd>
+          <dt>Session / Schema</dt><dd id="chip-ver">—</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h2>Runtime Config (Session v5 <code>'C'</code>)</h2>
+        <form id="cfg-form" class="form-grid">
+          <label>SPI Clock (Hz)
+            <select id="cfg-clock">
+              <option value="1000000">1 MHz</option>
+              <option value="2000000">2 MHz</option>
+              <option value="4000000">4 MHz</option>
+              <option value="10000000">10 MHz</option>
+              <option value="20000000">20 MHz</option>
+              <option value="40000000">40 MHz</option>
+            </select>
+          </label>
+          <label>Batch Pages
+            <input id="cfg-batch" type="number" min="1" max="64" value="8">
+          </label>
+          <label class="inline"><input id="cfg-quad" type="checkbox"> Quad (x4)</label>
+          <label class="inline"><input id="cfg-ecc" type="checkbox"> On-die ECC</label>
+          <label class="inline"><input id="cfg-verify" type="checkbox" checked> Double-read verify</label>
+          <button id="btn-apply-cfg" type="submit" disabled>Apply Config</button>
+        </form>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Extract &amp; Repair</h2>
+      <div class="actions">
+        <button id="btn-dump" class="primary" type="button" disabled>Full Dump ('G')</button>
+        <label class="compact">Start <input id="range-start" type="number" min="0" value="0"></label>
+        <label class="compact">Pages <input id="range-count" type="number" min="1" value="64"></label>
+        <button id="btn-range" type="button" disabled>Range Peek ('R')</button>
+        <button id="btn-heal" type="button" disabled>Heal Bad Pages ('X')</button>
+      </div>
+      <div class="progress-wrap">
+        <label for="dump-progress">Transfer progress</label>
+        <progress id="dump-progress" max="100" value="0"></progress>
+        <span id="dump-progress-text" class="mono">0 / 0 pages</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Instant Triage &amp; Downloads</h2>
+      <dl class="kv">
+        <dt>Size</dt><dd id="tri-size" class="mono">—</dd>
+        <dt>SHA-256</dt><dd id="tri-sha" class="mono">—</dd>
+        <dt>Entropy</dt><dd id="tri-entropy" class="mono">—</dd>
+        <dt>Bad CRC Pages</dt><dd id="tri-bad" class="mono">—</dd>
+        <dt>Plane Check</dt><dd id="tri-planes" class="mono">—</dd>
+        <dt>Signatures</dt><dd id="tri-sigs" class="mono">—</dd>
+      </dl>
+      <div class="actions">
+        <button id="btn-dl-bin" type="button" disabled>Download .bin</button>
+        <button id="btn-dl-meta" type="button" disabled>Download .meta.json</button>
+        <button id="btn-dl-bad" type="button" disabled>Download .badpages.json</button>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
