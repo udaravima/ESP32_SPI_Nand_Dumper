@@ -1,23 +1,37 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
+  ECHO_SIZE,
   FLAG_PAGECRC,
+  PROFILE_BLOB_SIZE,
   classifyOddBlocks,
   crc32,
   decodeFramedPages,
   decodeNrsp,
   encodeNrsp,
+  fromHex,
+  packArmRequest,
   packCfgRequest,
   packHeader,
+  packPushRequest,
   packRangeRequest,
   packRereadRequest,
+  packSessionClose,
   parseCfgReply,
   parseHeader,
   parseInfo,
+  parsePushEcho,
+  parseTelemetryText,
   scanSignatures,
   shannonEntropy,
   toHex,
+  validateProfileBlob,
 } from "./protocol.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const GOLDEN_MICRON_HEX =
   "4e414e444d5002008008800040000008000002002c2406000000001103ace564";
@@ -110,7 +124,7 @@ test("decodeFramedPages preserves bad pages and flags index", () => {
   assert.ok(FLAG_PAGECRC === 0x08);
 });
 
-test("entropy, plane-aliasing check, and firmware signatures", () => {
+test("entropy, plane-aliasing check, and firmware signatures incl. XZ and cpio", () => {
   assert.equal(shannonEntropy(new Uint8Array(256).fill(0xff)), 0);
   const varied = new Uint8Array(256);
   for (let i = 0; i < 256; i++) varied[i] = i;
@@ -119,18 +133,112 @@ test("entropy, plane-aliasing check, and firmware signatures", () => {
   const ps = 16;
   const ppb = 4;
   const dump = new Uint8Array(ps * ppb * 4).fill(0x11);
-  // Block 0: distinct pages; Block 1: mirror of Block 0's last page (affected!)
   for (let p = 0; p < ppb; p++) dump.fill(0x20 + p, p * ps, (p + 1) * ps);
   for (let p = 0; p < ppb; p++) dump.fill(0x23, (ppb + p) * ps, (ppb + p + 1) * ps);
-  // Block 2 & 3: distinct clean data
   for (let p = 0; p < ppb; p++) dump.fill(0x40 + p, (3 * ppb + p) * ps, (3 * ppb + p + 1) * ps);
   const planes = classifyOddBlocks(dump, ps, ppb);
   assert.deepEqual(planes.affected, [1]);
   assert.deepEqual(planes.clean, [3]);
 
-  const fw = new Uint8Array(8192).fill(0xff);
+  const fw = new Uint8Array(12288).fill(0xff);
   fw.set([0x55, 0x42, 0x49, 0x23], 0);
   fw.set([0x68, 0x73, 0x71, 0x73], 4096);
+  fw.set([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], 5120);
+  fw.set([0x30, 0x37, 0x30, 0x37, 0x30, 0x31], 6144);
   const sigs = scanSignatures(fw);
-  assert.deepEqual(sigs.map((s) => s.name), ["UBI#", "SquashFS (LE)"]);
+  assert.deepEqual(sigs.map((s) => s.name), ["UBI#", "SquashFS (LE)", "XZ", "cpio newc"]);
+  assert.ok(sigs.every((s) => typeof s.description === "string" && s.description.length > 0));
+});
+
+test("fromHex, packPushRequest, parsePushEcho, packArmRequest, packSessionClose", () => {
+  assert.deepEqual(Array.from(fromHex("deadBEEF")), [0xde, 0xad, 0xbe, 0xef]);
+  assert.throws(() => fromHex("abc"), /even length/);
+  assert.throws(() => fromHex("zz"), /invalid/);
+
+  const echo = new Uint8Array(ECHO_SIZE);
+  const v = new DataView(echo.buffer);
+  echo.set(new TextEncoder().encode("DS35Q1GA"), 0);
+  v.setUint32(24, 2112, true);
+  v.setUint32(28, 64, true);
+  v.setUint32(32, 64, true);
+  v.setUint32(36, 1024, true);
+  v.setUint8(40, 1);
+  echo.set([0xe5, 0x71, 0x00, 0x00], 41);
+  echo.set([0xe5, 0x71, 0x00], 45);
+  v.setUint32(48, 0x12345678, true);
+  v.setUint8(52, 0);
+  const parsed = parsePushEcho(echo);
+  assert.equal(parsed.name, "DS35Q1GA");
+  assert.equal(parsed.pageSize, 2112);
+  assert.equal(parsed.spareSize, 64);
+  assert.equal(parsed.pagesPerBlock, 64);
+  assert.equal(parsed.totalBlocks, 1024);
+  assert.equal(parsed.planes, 1);
+  assert.deepEqual(parsed.profileId, [0xe5, 0x71, 0, 0]);
+  assert.deepEqual(parsed.detectedId, [0xe5, 0x71, 0]);
+  assert.equal(parsed.crc32, 0x12345678);
+  assert.equal(parsed.family, "spi-nand");
+
+  const arm = packArmRequest(0x12345678);
+  assert.equal(arm[0], 0x41);
+  assert.equal(new DataView(arm.buffer).getUint32(1, true), 0x12345678);
+
+  const close = packSessionClose();
+  assert.equal(new TextDecoder().decode(close), "PEXIT00");
+});
+
+test("parseTelemetryText parses Carrier v2.1 menu, power-cycle, USB-only, mute, and clock-cal", () => {
+  const menu = [
+    "  Target rail: 3308 mV (3V3 OK) | Interlock: RO  ([V] power-cycle)",
+    "  Battery:     4012 mV (82%) | OLED: OK | [Q] Buzzer: ON",
+  ].join("\n");
+  const t1 = parseTelemetryText(menu);
+  assert.equal(t1.vtgtMv, 3308);
+  assert.equal(t1.railName, "3V3 OK");
+  assert.equal(t1.rwEnabled, false);
+  assert.equal(t1.vbatMv, 4012);
+  assert.equal(t1.vbatPct, 82);
+  assert.equal(t1.usbOnly, false);
+  assert.equal(t1.oledOk, true);
+  assert.equal(t1.muted, false);
+
+  const usb = parseTelemetryText("  Battery:     USB only | OLED: none | [Q] Buzzer: MUTE\n  Target power-cycled: V_TGT = 1805 mV (1V8 OK)");
+  assert.equal(usb.usbOnly, true);
+  assert.equal(usb.oledOk, false);
+  assert.equal(usb.muted, true);
+  assert.equal(usb.vtgtMv, 1805);
+  assert.equal(usb.railName, "1V8 OK");
+
+  const cal = parseTelemetryText([
+    "     1 MHz: PASS",
+    "    10 MHz: PASS",
+    "    20 MHz: FAIL",
+    "  [+] Selected fastest stable SPI clock: 10000000 Hz",
+  ].join("\n"));
+  assert.deepEqual(cal.calSteps, [
+    { mhz: 1, pass: true },
+    { mhz: 10, pass: true },
+    { mhz: 20, pass: false },
+  ]);
+  assert.equal(cal.calBestHz, 10000000);
+});
+
+test("chips_catalog.json blobs validate byte-for-byte for golden parts", () => {
+  const catalogPath = path.join(__dirname, "chips_catalog.json");
+  const catalog = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
+  assert.equal(catalog.schema_ver, 2);
+  assert.ok(catalog.count >= 300);
+
+  const golden = ["DS35Q1GA", "MT29F2G01ABAGD", "W25Q128.V", "MX25L25635F", "24CM02", "25xx040"];
+  for (const name of golden) {
+    const entry = catalog.chips.find((c) => c.name === name);
+    assert.ok(entry, `Missing ${name} in chips_catalog.json`);
+    const blob = fromHex(entry.blob_hex);
+    assert.equal(blob.length, PROFILE_BLOB_SIZE);
+    const meta = validateProfileBlob(blob);
+    assert.equal(meta.name, name);
+    const req = packPushRequest(blob);
+    assert.equal(req[0], 0x50);
+    assert.equal(req.length, 1 + PROFILE_BLOB_SIZE);
+  }
 });
