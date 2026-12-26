@@ -135,6 +135,7 @@ typedef enum {
   NAND_PRF_E_NOT_ARMED,       // GO while a pushed profile is still unarmed
   NAND_PRF_E_BAD_CMD,         // unknown session command byte
   NAND_PRF_E_TIMEOUT,         // the link went quiet mid-command
+  NAND_PRF_E_BAD_RANGE,       // 'R'/'X' range or page list out of bounds / empty
 } nand_prf_err_t;
 
 const char *nand_prf_err_name(nand_prf_err_t e);

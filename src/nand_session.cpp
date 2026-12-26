@@ -7,6 +7,9 @@ static void put_u16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
 static void put_u32(uint8_t *p, uint32_t v) {
   p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
 }
+static uint16_t get_u16(const uint8_t *p) {
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
 static uint32_t get_u32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
          ((uint32_t)p[3] << 24);
@@ -33,6 +36,14 @@ static void reply(const nand_link_t *l, uint8_t cmd, nand_prf_err_t st,
 void nand_session_begin(nand_session_t *s) {
   s->has_staged = false;
   s->staged_crc = 0;
+  s->range_start = 0;
+  s->range_count = 0;
+  s->reread_count = 0;
+}
+
+static uint32_t active_total_pages(const nand_session_t *s) {
+  if (!s->active) return 0;
+  return s->active->total_blocks * s->active->pages_per_block;
 }
 
 // The detected ID in the view a profile of this family is checked against.
@@ -163,6 +174,67 @@ static nand_sess_action_t do_arm(nand_session_t *s, const nand_link_t *l) {
   return NAND_SESS_ARMED;
 }
 
+static nand_sess_action_t do_range(nand_session_t *s, const nand_link_t *l) {
+  uint8_t args[8];
+  if (l->read(l->ctx, args, sizeof(args), s->timeout_ms) != sizeof(args)) {
+    reply(l, NAND_CMD_RANGE, NAND_PRF_E_TIMEOUT, NULL, 0);
+    return NAND_SESS_CLOSE;
+  }
+  if (s->has_staged) {
+    reply(l, NAND_CMD_RANGE, NAND_PRF_E_NOT_ARMED, NULL, 0);
+    return NAND_SESS_CLOSE;
+  }
+  uint32_t start = get_u32(args);
+  uint32_t count = get_u32(args + 4);
+  uint32_t total = active_total_pages(s);
+  if (count == 0 || start >= total || count > total - start) {
+    reply(l, NAND_CMD_RANGE, NAND_PRF_E_BAD_RANGE, NULL, 0);
+    return NAND_SESS_MORE;
+  }
+  s->range_start = start;
+  s->range_count = count;
+  return NAND_SESS_RANGE;
+}
+
+static nand_sess_action_t do_reread(nand_session_t *s, const nand_link_t *l) {
+  uint8_t hdr[2];
+  if (l->read(l->ctx, hdr, sizeof(hdr), s->timeout_ms) != sizeof(hdr)) {
+    reply(l, NAND_CMD_REREAD, NAND_PRF_E_TIMEOUT, NULL, 0);
+    return NAND_SESS_CLOSE;
+  }
+  uint16_t count = get_u16(hdr);
+  if (count == 0) {
+    reply(l, NAND_CMD_REREAD, NAND_PRF_E_BAD_RANGE, NULL, 0);
+    return NAND_SESS_MORE;
+  }
+  if (count > NAND_REREAD_MAX) {
+    // Unread page indices remain on the wire, so close rather than guess framing.
+    reply(l, NAND_CMD_REREAD, NAND_PRF_E_BAD_RANGE, NULL, 0);
+    return NAND_SESS_CLOSE;
+  }
+  uint8_t raw[NAND_REREAD_MAX * 4];
+  size_t need = (size_t)count * 4;
+  if (l->read(l->ctx, raw, need, s->timeout_ms) != need) {
+    reply(l, NAND_CMD_REREAD, NAND_PRF_E_TIMEOUT, NULL, 0);
+    return NAND_SESS_CLOSE;
+  }
+  if (s->has_staged) {
+    reply(l, NAND_CMD_REREAD, NAND_PRF_E_NOT_ARMED, NULL, 0);
+    return NAND_SESS_CLOSE;
+  }
+  uint32_t total = active_total_pages(s);
+  for (uint16_t i = 0; i < count; i++) {
+    uint32_t idx = get_u32(raw + (size_t)i * 4);
+    if (idx >= total) {
+      reply(l, NAND_CMD_REREAD, NAND_PRF_E_BAD_RANGE, NULL, 0);
+      return NAND_SESS_MORE;
+    }
+    s->reread_pages[i] = idx;
+  }
+  s->reread_count = count;
+  return NAND_SESS_REREAD;
+}
+
 nand_sess_action_t nand_session_handle(nand_session_t *s, const nand_link_t *l, uint8_t cmd) {
   switch (cmd) {
     case NAND_CMD_INFO:
@@ -180,6 +252,10 @@ nand_sess_action_t nand_session_handle(nand_session_t *s, const nand_link_t *l, 
         return NAND_SESS_CLOSE;
       }
       return NAND_SESS_GO;
+    case NAND_CMD_RANGE:
+      return do_range(s, l);
+    case NAND_CMD_REREAD:
+      return do_reread(s, l);
     case '\r': case '\n': case ' ':
       return NAND_SESS_MORE;   // stray whitespace from a hand-typed session
     default:

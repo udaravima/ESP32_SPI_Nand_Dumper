@@ -282,7 +282,7 @@ void test_info_v2_carries_nor_id_and_family(void) {
   run();
   resp_t r = next_resp();
   TEST_ASSERT_EQUAL_UINT16(40, r.len);                        // v2's 38 + v3's 2
-  TEST_ASSERT_EQUAL_UINT8(3, r.payload[0]);                   // session v3
+  TEST_ASSERT_EQUAL_UINT8(NAND_SESSION_VER, r.payload[0]);    // current session version
   TEST_ASSERT_EQUAL_HEX8(0xEF, r.payload[34]);
   TEST_ASSERT_EQUAL_HEX8(0x40, r.payload[35]);
   TEST_ASSERT_EQUAL_HEX8(0x18, r.payload[36]);
@@ -369,6 +369,74 @@ void test_spi_eeprom_push_needs_a_plausible_status(void) {
   TEST_ASSERT_EQUAL_UINT8(CHIP_FAMILY_SPI_EEPROM, r.payload[52]);
 }
 
+static void feed_u16(uint16_t v) {
+  uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)};
+  feed(b, 2);
+}
+
+void test_range_read_valid_and_bounds(void) {
+  // resident_active: 1024 blocks * 64 pages = 65536 pages
+  feed("R", 1); feed_u32(10); feed_u32(4);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_RANGE, run());
+  TEST_ASSERT_EQUAL_UINT32(10, S.range_start);
+  TEST_ASSERT_EQUAL_UINT32(4, S.range_count);
+  TEST_ASSERT_EQUAL_UINT(0, M.out_len);
+
+  // Zero count -> E_BAD_RANGE, stays open
+  setUp();
+  feed("R", 1); feed_u32(0); feed_u32(0);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_MORE, run());
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_BAD_RANGE, next_resp().status);
+
+  // Overflow: start + count wraps 32-bit -> E_BAD_RANGE
+  setUp();
+  feed("R", 1); feed_u32(65535); feed_u32(0xFFFFFFFFu);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_MORE, run());
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_BAD_RANGE, next_resp().status);
+
+  // Unarmed staged push refuses 'R'
+  setUp();
+  push(GOLDEN_DS35Q1GA);
+  feed("R", 1); feed_u32(0); feed_u32(1);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_CLOSE, run());
+  next_resp();
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_NOT_ARMED, next_resp().status);
+}
+
+void test_reread_valid_and_bounds(void) {
+  feed("X", 1); feed_u16(3); feed_u32(0); feed_u32(42); feed_u32(65535);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_REREAD, run());
+  TEST_ASSERT_EQUAL_UINT16(3, S.reread_count);
+  TEST_ASSERT_EQUAL_UINT32(42, S.reread_pages[1]);
+  TEST_ASSERT_EQUAL_UINT(0, M.out_len);
+
+  // Empty list -> E_BAD_RANGE, stays open
+  setUp();
+  feed("X", 1); feed_u16(0);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_MORE, run());
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_BAD_RANGE, next_resp().status);
+
+  // Oversized list -> E_BAD_RANGE, closes stream
+  setUp();
+  feed("X", 1); feed_u16(NAND_REREAD_MAX + 1);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_CLOSE, run());
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_BAD_RANGE, next_resp().status);
+
+  // Out-of-bounds page index -> E_BAD_RANGE, stays open
+  setUp();
+  feed("X", 1); feed_u16(2); feed_u32(1); feed_u32(65536);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_MORE, run());
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_BAD_RANGE, next_resp().status);
+
+  // Unarmed staged push refuses 'X'
+  setUp();
+  push(GOLDEN_DS35Q1GA);
+  feed("X", 1); feed_u16(1); feed_u32(5);
+  TEST_ASSERT_EQUAL_INT(NAND_SESS_CLOSE, run());
+  next_resp();
+  TEST_ASSERT_EQUAL_UINT8(NAND_PRF_E_NOT_ARMED, next_resp().status);
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_bare_go_still_dumps);
@@ -392,5 +460,7 @@ int main(int, char **) {
   RUN_TEST(test_info_v3_carries_eeprom_presence);
   RUN_TEST(test_i2c_eeprom_push_needs_its_addresses_to_answer);
   RUN_TEST(test_spi_eeprom_push_needs_a_plausible_status);
+  RUN_TEST(test_range_read_valid_and_bounds);
+  RUN_TEST(test_reread_valid_and_bounds);
   return UNITY_END();
 }

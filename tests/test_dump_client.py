@@ -82,3 +82,34 @@ def test_write_metadata_roundtrip(tmp_path):
     meta = json.load(open(str(p) + ".meta.json"))
     assert meta["geometry"]["page_size"] == 2176
     assert meta["bytes_received"] == g["total_bytes"]
+
+
+def test_heal_badpages_patches_only_crc_good_pages(tmp_path):
+    ps = 8
+    orig = b"00000000" + b"BADPAGE1" + b"22222222" + b"BADPAGE3"
+    dump_file = tmp_path / "d.bin"
+    dump_file.write_bytes(orig)
+
+    good_p1 = b"GOODONE1"
+    bad_p3 = bytearray(_frame(b"GOODONE3"))
+    bad_p3[2] ^= 0xFF  # fails CRC seal -> must NOT overwrite page 3
+    hdr = build_header(page_size=ps, spare_size=0, pages_per_block=4, total_blocks=1,
+                       total_pages=2, total_bytes=16, mfr_id=0x2C, dev_id=0x24,
+                       page_addr_bits=2, flags=dump.FLAG_PAGECRC)
+    sock = FakeSocket(_frame(good_p1) + bytes(bad_p3))
+
+    requested = []
+    def fake_req(_sock, batch):
+        requested.append(list(batch))
+        return dump.parse_header(hdr)
+
+    healed, still_bad = dump.heal_badpages(sock, str(dump_file), [3, 1, 1], ps,
+                                           request_fn=fake_req)
+    assert requested == [[1, 3]]
+    assert healed == [1]
+    assert still_bad == [3]
+    out = dump_file.read_bytes()
+    assert out[0:8] == b"00000000"
+    assert out[8:16] == good_p1
+    assert out[16:24] == b"22222222"
+    assert out[24:32] == b"BADPAGE3"  # untouched because CRC failed

@@ -486,3 +486,37 @@ def test_c_device_spi_eeprom_needs_a_plausible_status(device_bin):
     dev.sendall(b"G")
     assert dump.recv_exact(dev, 24).rstrip(b"\0") == b"25xx040"
     assert dev.close() == 0
+
+
+# ---- session v4: range read ('R') & selective page re-read ('X') --------------------
+def test_c_device_range_read_streams_framed_slice(device_bin):
+    dev = PipeDevice(device_bin, DS35_ID)
+    geom = dump.send_range_request(dev, 5, 3)
+    assert geom["total_pages"] == 3 and geom["page_size"] == 16
+    assert geom["flags"] & dump.FLAG_PAGECRC
+    import io
+    fout = io.BytesIO()
+    res = dump.receive_pages(dev, geom, fout)
+    assert res.bad_pages == [] and res.pages_received == 3 and not res.truncated
+    expected = b"".join(
+        bytes((p * 31 + b) & 0xFF for b in range(16)) for p in (5, 6, 7)
+    )
+    assert fout.getvalue() == expected
+    assert dev.close() == 0
+
+
+def test_c_device_reread_and_bad_range_refusal(device_bin):
+    dev = PipeDevice(device_bin, DS35_ID)
+    with pytest.raises(dump.SessionError, match="E_BAD_RANGE"):
+        dump.send_range_request(dev, 100000, 1)
+    geom = dump.send_reread_request(dev, [2, 9])
+    assert geom["total_pages"] == 2
+    import io
+    fout = io.BytesIO()
+    res = dump.receive_pages(dev, geom, fout)
+    assert res.bad_pages == [] and res.pages_received == 2
+    expected = b"".join(
+        bytes((p * 31 + b) & 0xFF for b in range(16)) for p in (2, 9)
+    )
+    assert fout.getvalue() == expected
+    assert dev.close() == 0

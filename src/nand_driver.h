@@ -5,6 +5,7 @@
 #include "driver/spi_master.h"
 #include "nand_profile.h"   // active_profile_t, nand_read_mode_t
 #include "nand_seq.h"       // nand_page_result_t
+#include "onfi.h"           // onfi_info_t
 #include "board_pins.h"
 
 #define NAND_STATUS_OIP          0x01
@@ -37,6 +38,9 @@ void      nand_set_feature(uint8_t addr, uint8_t value);
 void      nand_set_ecc(bool on);
 uint8_t   nand_get_status(void);              // raw status register; decode with the profile
 void      nand_read_id(uint8_t id[3]);        // mfr, dev, dev2 (third byte for disambiguation)
+// Read the ONFI parameter page via temporary B0h OTP/CFG enable (strictly
+// read-only; restores B0h before returning). Returns false if no valid ONFI.
+bool      nand_probe_onfi(onfi_info_t *out);
 // Multi-plane geometry: page reads remember the row's plane and the next
 // cache read selects it. planes = 1 (the default) keeps column 0.
 void      nand_set_plane_config(uint8_t planes, uint8_t page_addr_bits, uint32_t main_size);

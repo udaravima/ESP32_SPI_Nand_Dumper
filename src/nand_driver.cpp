@@ -247,3 +247,30 @@ void nand_read_id(uint8_t id[3]) {
 uint8_t nand_get_status(void) {
   return nand_get_feature(s_status_addr);
 }
+
+// Read 3x 256-byte ONFI parameter page copies from row 0x01 after enabling
+// the configuration register's OTP/CFG_EN bit (0x40), then unconditionally
+// restore the original configuration register value.
+bool nand_probe_onfi(onfi_info_t *out) {
+  if (!s_spi || !out) return false;
+  uint8_t saved_cfg = nand_get_feature(s_cfg_addr);
+  nand_set_feature(s_cfg_addr, (uint8_t)(saved_cfg | 0x40));
+
+  const int len = ONFI_PAGE_SIZE * ONFI_COPIES;
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_DMA);
+  bool ok = false;
+  if (buf) {
+    uint16_t saved_col = s_seq.cache_col;
+    nand_seq_page_read(&s_seq, 0x01);
+    if (nand_wait_ready()) {
+      s_seq.cache_col = 0;
+      nand_seq_read_cache(&s_seq, buf, len, false);
+      ok = onfi_parse_copies(buf, len, out);
+    }
+    s_seq.cache_col = saved_col;
+    free(buf);
+  }
+
+  nand_set_feature(s_cfg_addr, saved_cfg);
+  return ok;
+}

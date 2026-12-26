@@ -104,11 +104,19 @@ def main(argv=None):
     ap.add_argument("dumps", nargs="+", help="one or more <dump>.bin files")
     ap.add_argument("-o", "--out", help="write a repaired image (needs 2+ dumps)")
     ap.add_argument("--page-size", type=int, help="override page size (else from .meta.json)")
+    ap.add_argument("--triage", action="store_true",
+                    help="print SHA-256, entropy, padding, plane check & firmware signatures")
     args = ap.parse_args(argv)
 
     print("[*] Dump health:")
     for d in args.dumps:
         report_health(d)
+
+    if args.triage and not args.out:
+        from tools.triage_dump import format_triage_report, triage_file
+        for d in args.dumps:
+            print()
+            print(format_triage_report(triage_file(d, page_size=args.page_size)))
 
     if not args.out:
         return
@@ -131,6 +139,10 @@ def main(argv=None):
     print(f"\n[*] Repaired -> {args.out}")
     print(f"[*] {good}/{total_pages} pages taken from a CRC-good copy; "
           f"{maj} needed majority voting (all copies flagged bad).")
+    if args.triage:
+        from tools.triage_dump import format_triage_report, triage_file
+        print()
+        print(format_triage_report(triage_file(args.out, page_size=page_size)))
 
 
 if __name__ == "__main__":
