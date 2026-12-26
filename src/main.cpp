@@ -285,7 +285,7 @@ void show_menu() {
 
   Serial.println();
   Serial.println("========================================");
-  Serial.println("  ESP32 SPI Flash Dumper v3.1.1 — Config");
+  Serial.println("  ESP32 SPI Flash Dumper v4.0.0-rc.1 — Config");
   Serial.println("========================================");
   const uint8_t *id = id_view(cur_family());
   const char *fam = family_name(cur_family());
@@ -931,7 +931,7 @@ void setup() {
   delay(500);
 
   Serial.println("\n========================================");
-  Serial.println("  ESP32 SPI NAND Dumper v3.1.1");
+  Serial.println("  ESP32 SPI Flash Dumper v4.0.0-rc.1");
   Serial.println("  Auto-detect + WiFi TCP");
   Serial.println("========================================");
 
