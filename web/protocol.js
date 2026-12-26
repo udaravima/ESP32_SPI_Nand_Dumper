@@ -1,9 +1,17 @@
-// Pure, zero-dependency protocol + triage module for the ESP32 Flash Tool WebSerial UI.
-// Matches src/nand_session.h, src/dump_header.h, and tools/triage_dump.py byte-for-byte.
+// Pure, zero-dependency protocol + triage module for OpenFlash Studio.
+// Matches src/nand_session.h, src/nand_profile.h, src/dump_header.h, and
+// tools/triage_dump.py byte-for-byte.
 
 export const RESP_MAGIC = new Uint8Array([0x4e, 0x52, 0x53, 0x50]); // "NRSP"
 export const HEADER_MAGIC = new Uint8Array([0x4e, 0x41, 0x4e, 0x44, 0x4d, 0x50]); // "NANDMP"
+export const PROFILE_MAGIC = new Uint8Array([0x50, 0x52, 0x46]); // "PRF"
 export const HEADER_SIZE = 32;
+
+export const PROFILE_SCHEMA_VER = 2;
+export const PROFILE_SIZE = 128;
+export const PROFILE_BLOB_SIZE = 3 + 1 + 2 + PROFILE_SIZE + 4; // 138
+export const ECHO_SIZE = 53;
+export const DEFAULT_BBM = Object.freeze({ offset: 0, length: 1, good: 0xff, pages: ["first"] });
 
 export const FLAG_ECC_ON = 0x01;
 export const FLAG_QUAD = 0x02;
@@ -61,6 +69,24 @@ export function toHex(bytes) {
   return out;
 }
 
+export function fromHex(hex) {
+  if (typeof hex !== "string") throw new Error("Hex input must be a string");
+  if (hex.length % 2 !== 0) throw new Error("Hex string must have even length");
+  if (hex.length && !/^[0-9a-fA-F]+$/.test(hex)) {
+    throw new Error("Hex string contains invalid characters");
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function decodeCString(bytes) {
+  const nul = bytes.indexOf(0);
+  return new TextDecoder().decode(nul >= 0 ? bytes.subarray(0, nul) : bytes);
+}
+
 export function encodeNrsp(cmdChar, status = 0, payload = new Uint8Array(0)) {
   const buf = new Uint8Array(8 + payload.length + 4);
   buf.set(RESP_MAGIC, 0);
@@ -97,12 +123,9 @@ export function decodeNrsp(frame) {
 export function parseInfo(payload) {
   if (payload.length < 34) throw new Error("INFO payload too short");
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const dec = new TextDecoder();
-  const nameBytes = payload.slice(10, 34);
-  const nul = nameBytes.indexOf(0);
-  const name = dec.decode(nul >= 0 ? nameBytes.slice(0, nul) : nameBytes);
+  const name = decodeCString(payload.subarray(10, 34));
   const stateIdx = view.getUint8(9);
-  const info = {
+  return {
     sessionVer: view.getUint8(0),
     schemaVer: view.getUint8(1),
     maxPageSize: view.getUint32(2, true),
@@ -114,7 +137,127 @@ export function parseInfo(payload) {
     i2cAckMask: payload.length >= 40 ? view.getUint8(38) : null,
     spiEeStatus: payload.length >= 40 ? view.getUint8(39) : null,
   };
-  return info;
+}
+
+export function validateProfileBlob(blob) {
+  if (!(blob instanceof Uint8Array)) throw new Error("Profile blob must be a Uint8Array");
+  if (blob.length !== PROFILE_BLOB_SIZE) {
+    throw new Error(`E_BAD_LEN: expected ${PROFILE_BLOB_SIZE} bytes, got ${blob.length}`);
+  }
+  for (let i = 0; i < 3; i++) {
+    if (blob[i] !== PROFILE_MAGIC[i]) throw new Error("E_BAD_MAGIC: missing PRF header");
+  }
+  if (blob[3] !== PROFILE_SCHEMA_VER) {
+    throw new Error(`E_SCHEMA_VER: expected v${PROFILE_SCHEMA_VER}, got v${blob[3]}`);
+  }
+  const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  const bodyLen = view.getUint16(4, true);
+  if (bodyLen !== PROFILE_SIZE) {
+    throw new Error(`E_BAD_LEN: body length ${bodyLen} !== ${PROFILE_SIZE}`);
+  }
+  const expectedCrc = view.getUint32(6 + PROFILE_SIZE, true);
+  const gotCrc = crc32(blob, 0, 6 + PROFILE_SIZE);
+  if (expectedCrc !== gotCrc) {
+    throw new Error("E_BAD_CRC: profile blob CRC32 mismatch");
+  }
+  return {
+    crc32: gotCrc,
+    name: decodeCString(blob.subarray(6, 30)),
+  };
+}
+
+export function packPushRequest(blob) {
+  validateProfileBlob(blob);
+  const out = new Uint8Array(1 + PROFILE_BLOB_SIZE);
+  out[0] = 0x50; // 'P'
+  out.set(blob, 1);
+  return out;
+}
+
+export function parsePushEcho(payload) {
+  if (payload.length < ECHO_SIZE) {
+    throw new Error(`Echo payload too short (expected ${ECHO_SIZE}, got ${payload.length})`);
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    name: decodeCString(payload.subarray(0, 24)),
+    pageSize: view.getUint32(24, true),
+    spareSize: view.getUint32(28, true),
+    pagesPerBlock: view.getUint32(32, true),
+    totalBlocks: view.getUint32(36, true),
+    planes: view.getUint8(40),
+    profileId: [view.getUint8(41), view.getUint8(42), view.getUint8(43), view.getUint8(44)],
+    detectedId: [view.getUint8(45), view.getUint8(46), view.getUint8(47)],
+    crc32: view.getUint32(48, true),
+    family: FAMILIES[view.getUint8(52)] || "spi-nand",
+  };
+}
+
+export function packArmRequest(blobCrc32) {
+  const buf = new Uint8Array(5);
+  buf[0] = 0x41; // 'A'
+  new DataView(buf.buffer).setUint32(1, blobCrc32 >>> 0, true);
+  return buf;
+}
+
+// Sends 'P' with an intentionally invalid magic ("EXIT00") so serve_session()
+// replies with E_BAD_MAGIC and returns cleanly to loop() without side effects.
+export function packSessionClose() {
+  return new Uint8Array([0x50, 0x45, 0x58, 0x49, 0x54, 0x30, 0x30]);
+}
+
+export function parseTelemetryText(text) {
+  const out = {};
+  if (!text) return out;
+
+  const railMatch = text.match(/Target rail:\s*(\d+)\s*mV\s*\(([^)]+)\)\s*\|\s*Interlock:\s*(RO|RW)/);
+  if (railMatch) {
+    out.vtgtMv = Number(railMatch[1]);
+    out.railName = railMatch[2].trim();
+    out.rwEnabled = railMatch[3] === "RW";
+  }
+
+  const cycleMatch = text.match(/Target power-cycled:\s*V_TGT\s*=\s*(\d+)\s*mV\s*\(([^)]+)\)/);
+  if (cycleMatch) {
+    out.vtgtMv = Number(cycleMatch[1]);
+    out.railName = cycleMatch[2].trim();
+  }
+
+  const batMatch = text.match(/Battery:\s*(\d+)\s*mV\s*\((\d+)%\)/);
+  if (batMatch) {
+    out.vbatMv = Number(batMatch[1]);
+    out.vbatPct = Number(batMatch[2]);
+    out.usbOnly = false;
+  } else if (/Battery:\s*USB only/.test(text)) {
+    out.vbatMv = null;
+    out.vbatPct = null;
+    out.usbOnly = true;
+  }
+
+  const oledMatch = text.match(/OLED:\s*(OK|none)/);
+  if (oledMatch) {
+    out.oledOk = oledMatch[1] === "OK";
+  }
+
+  const buzzMatch = text.match(/Buzzer:\s*(MUTE|MUTED|ON)/);
+  if (buzzMatch) {
+    out.muted = buzzMatch[1] !== "ON";
+  }
+
+  const calSteps = [];
+  const stepRe = /^\s*(\d+)\s*MHz:\s*(PASS|FAIL)\s*$/gm;
+  let m;
+  while ((m = stepRe.exec(text)) !== null) {
+    calSteps.push({ mhz: Number(m[1]), pass: m[2] === "PASS" });
+  }
+  if (calSteps.length) out.calSteps = calSteps;
+
+  const bestMatch = text.match(/Selected fastest stable SPI clock:\s*(\d+)\s*Hz/);
+  if (bestMatch) {
+    out.calBestHz = Number(bestMatch[1]);
+  }
+
+  return out;
 }
 
 export function packHeader(g) {
@@ -237,14 +380,15 @@ export function decodeFramedPages(stream, pageSize, totalPages) {
   return { data, badPages };
 }
 
-export function shannonEntropy(bytes) {
-  if (!bytes.length) return 0;
+export function shannonEntropy(bytes, start = 0, end = bytes.length) {
+  const len = end - start;
+  if (len <= 0) return 0;
   const counts = new Uint32Array(256);
-  for (let i = 0; i < bytes.length; i++) counts[bytes[i]]++;
+  for (let i = start; i < end; i++) counts[bytes[i]]++;
   let h = 0;
   for (let i = 0; i < 256; i++) {
     if (!counts[i]) continue;
-    const p = counts[i] / bytes.length;
+    const p = counts[i] / len;
     h -= p * Math.log2(p);
   }
   return h;
@@ -276,16 +420,18 @@ export function classifyOddBlocks(bytes, pageSize, pagesPerBlock) {
   return { affected, clean, inconclusive };
 }
 
-const SIGNATURES = [
-  { name: "UBI#", magic: [0x55, 0x42, 0x49, 0x23], align4k: false },
-  { name: "UBI!", magic: [0x55, 0x42, 0x49, 0x21], align4k: false },
-  { name: "SquashFS (LE)", magic: [0x68, 0x73, 0x71, 0x73], align4k: false },
-  { name: "SquashFS (BE)", magic: [0x73, 0x71, 0x73, 0x68], align4k: false },
-  { name: "U-Boot uImage", magic: [0x27, 0x05, 0x19, 0x56], align4k: false },
-  { name: "FDT / DTB", magic: [0xd0, 0x0d, 0xfe, 0xed], align4k: false },
-  { name: "JFFS2 (LE)", magic: [0x85, 0x19], align4k: true },
-  { name: "gzip", magic: [0x1f, 0x8b, 0x08], align4k: true },
-  { name: "ELF", magic: [0x7f, 0x45, 0x4c, 0x46], align4k: false },
+export const SIGNATURES = [
+  { name: "UBI#", magic: [0x55, 0x42, 0x49, 0x23], align4k: false, description: "UBI erase counter header" },
+  { name: "UBI!", magic: [0x55, 0x42, 0x49, 0x21], align4k: false, description: "UBI volume identifier header" },
+  { name: "SquashFS (LE)", magic: [0x68, 0x73, 0x71, 0x73], align4k: false, description: "SquashFS filesystem (little-endian)" },
+  { name: "SquashFS (BE)", magic: [0x73, 0x71, 0x73, 0x68], align4k: false, description: "SquashFS filesystem (big-endian)" },
+  { name: "U-Boot uImage", magic: [0x27, 0x05, 0x19, 0x56], align4k: false, description: "U-Boot legacy uImage header" },
+  { name: "FDT / DTB", magic: [0xd0, 0x0d, 0xfe, 0xed], align4k: false, description: "Flattened Device Tree blob" },
+  { name: "JFFS2 (LE)", magic: [0x85, 0x19], align4k: true, description: "JFFS2 node marker (little-endian)" },
+  { name: "gzip", magic: [0x1f, 0x8b, 0x08], align4k: true, description: "gzip compressed stream" },
+  { name: "XZ", magic: [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], align4k: false, description: "XZ compressed stream" },
+  { name: "cpio newc", magic: [0x30, 0x37, 0x30, 0x37, 0x30, 0x31], align4k: false, description: "cpio newc archive" },
+  { name: "ELF", magic: [0x7f, 0x45, 0x4c, 0x46], align4k: false, description: "ELF executable/library" },
 ];
 
 export function scanSignatures(bytes, maxHits = 64, step = 512) {
@@ -299,7 +445,7 @@ export function scanSignatures(bytes, maxHits = 64, step = 512) {
         if (bytes[off + j] !== sig.magic[j]) { match = false; break; }
       }
       if (match) {
-        hits.push({ offset: off, name: sig.name });
+        hits.push({ offset: off, name: sig.name, description: sig.description });
         if (hits.length >= maxHits) break;
       }
     }

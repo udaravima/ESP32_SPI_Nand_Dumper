@@ -1,0 +1,538 @@
+// Pure, DOM-free post-dump analysis engine for OpenFlash Studio.
+// Mirrors ecc_stripper.py, verify_dump.py, tools/binary_compare_fix.py,
+// tools/check_planes.py, and tools/triage_dump.py byte-for-byte.
+
+import {
+  DEFAULT_BBM,
+  classifyOddBlocks,
+  scanSignatures,
+} from "./protocol.js";
+
+const MAX_DIFF_SAMPLES = 5000;
+const MAX_ENTROPY_BUCKETS = 1024;
+
+export function markerPages(bbm, pagesPerBlock) {
+  const spec = bbm || DEFAULT_BBM;
+  const idxMap = { first: 0, second: 1, last: pagesPerBlock - 1 };
+  const set = new Set();
+  for (const name of spec.pages || ["first"]) {
+    const idx = idxMap[name];
+    if (idx !== undefined && idx >= 0 && idx < pagesPerBlock) set.add(idx);
+  }
+  return [...set].sort((a, b) => a - b);
+}
+
+export function scanBadBlocks(data, { pageSize, spareSize, pagesPerBlock, bbm = DEFAULT_BBM }) {
+  if (!pageSize || !pagesPerBlock) {
+    throw new Error("pageSize and pagesPerBlock are required");
+  }
+  const totalPages = Math.floor(data.length / pageSize);
+  const totalBlocks = Math.ceil(totalPages / pagesPerBlock);
+  if (!spareSize) {
+    return { badBlocks: [], badBlockSet: new Set(), totalBlocks };
+  }
+  const spec = bbm || DEFAULT_BBM;
+  if (spec.offset + spec.length > spareSize) {
+    throw new Error("bad-block marker lies outside the spare area");
+  }
+  const mainSize = pageSize - spareSize;
+  const lo = mainSize + spec.offset;
+  const hi = lo + spec.length;
+  const good = spec.good & 0xff;
+  const checkPages = markerPages(spec, pagesPerBlock);
+  const badBlocks = [];
+  const badBlockSet = new Set();
+
+  for (let blk = 0; blk * pagesPerBlock < totalPages; blk++) {
+    const basePage = blk * pagesPerBlock;
+    const n = Math.min(pagesPerBlock, totalPages - basePage);
+    let isBad = false;
+    for (let i = 0; i < checkPages.length && !isBad; i++) {
+      const p = checkPages[i];
+      if (p >= n) continue;
+      const pOff = (basePage + p) * pageSize;
+      for (let k = lo; k < hi; k++) {
+        if (data[pOff + k] !== good) {
+          isBad = true;
+          break;
+        }
+      }
+    }
+    if (isBad) {
+      badBlocks.push(blk);
+      badBlockSet.add(blk);
+    }
+  }
+  return { badBlocks, badBlockSet, totalBlocks };
+}
+
+export function stripEccOob(data, { pageSize, spareSize, pagesPerBlock, bbm = DEFAULT_BBM }) {
+  if (!pageSize || !pagesPerBlock) {
+    throw new Error("pageSize and pagesPerBlock are required");
+  }
+  if (!spareSize) {
+    const totalPages = Math.floor(data.length / pageSize);
+    const totalBlocks = Math.ceil(totalPages / pagesPerBlock);
+    return {
+      cleanData: new Uint8Array(data),
+      badBlocks: [],
+      mainSize: pageSize,
+      totalBlocks,
+      skipped: true,
+    };
+  }
+  const { badBlocks, badBlockSet, totalBlocks } = scanBadBlocks(data, {
+    pageSize,
+    spareSize,
+    pagesPerBlock,
+    bbm,
+  });
+  const mainSize = pageSize - spareSize;
+  const totalPages = Math.floor(data.length / pageSize);
+  const cleanData = new Uint8Array(totalPages * mainSize);
+
+  for (let blk = 0; blk * pagesPerBlock < totalPages; blk++) {
+    const basePage = blk * pagesPerBlock;
+    const n = Math.min(pagesPerBlock, totalPages - basePage);
+    const dstBase = basePage * mainSize;
+    if (badBlockSet.has(blk)) {
+      cleanData.fill(0xff, dstBase, dstBase + n * mainSize);
+    } else {
+      for (let p = 0; p < n; p++) {
+        const srcOff = (basePage + p) * pageSize;
+        cleanData.set(data.subarray(srcOff, srcOff + mainSize), dstBase + p * mainSize);
+      }
+    }
+  }
+  return { cleanData, badBlocks, mainSize, totalBlocks, skipped: false };
+}
+
+// Byte-wise majority across equal-length Uint8Arrays; first variant wins ties.
+export function majorityBytes(variants) {
+  if (!variants || !variants.length) throw new Error("At least one variant is required");
+  const len = variants[0].length;
+  const out = new Uint8Array(len);
+  const counts = new Uint16Array(256);
+  const touched = [];
+
+  for (let i = 0; i < len; i++) {
+    const first = variants[0][i];
+    let allSame = true;
+    for (let v = 1; v < variants.length; v++) {
+      if (variants[v][i] !== first) {
+        allSame = false;
+        break;
+      }
+    }
+    if (allSame) {
+      out[i] = first;
+      continue;
+    }
+    touched.length = 0;
+    let top = 0;
+    for (let v = 0; v < variants.length; v++) {
+      const b = variants[v][i];
+      if (counts[b] === 0) touched.push(b);
+      counts[b]++;
+      if (counts[b] > top) top = counts[b];
+    }
+    let winner = first;
+    for (let v = 0; v < variants.length; v++) {
+      const b = variants[v][i];
+      if (counts[b] === top) {
+        winner = b;
+        break;
+      }
+    }
+    out[i] = winner;
+    for (let k = 0; k < touched.length; k++) counts[touched[k]] = 0;
+  }
+  return out;
+}
+
+function resolveConsensusByte(values, counts, touched) {
+  const numFiles = values.length;
+  const first = values[0];
+  let allSame = true;
+  for (let f = 1; f < numFiles; f++) {
+    if (values[f] !== first) {
+      allSame = false;
+      break;
+    }
+  }
+  if (allSame) {
+    return { agreed: true, value: first, resolved: true };
+  }
+  if (numFiles === 2) {
+    return { agreed: false, value: first, resolved: false };
+  }
+  touched.length = 0;
+  let bestVal = first;
+  let bestCount = 0;
+  let secondCount = 0;
+  for (let f = 0; f < numFiles; f++) {
+    const b = values[f];
+    if (counts[b] === 0) touched.push(b);
+    counts[b]++;
+  }
+  for (let k = 0; k < touched.length; k++) {
+    const b = touched[k];
+    const c = counts[b];
+    if (c > bestCount) {
+      secondCount = bestCount;
+      bestCount = c;
+      bestVal = b;
+    } else if (c > secondCount) {
+      secondCount = c;
+    }
+    counts[b] = 0;
+  }
+  if (bestCount === 1 || bestCount === secondCount) {
+    return { agreed: false, value: first, resolved: false };
+  }
+  return { agreed: false, value: bestVal, resolved: true };
+}
+
+function formatRepairReport(stats, dumps, strategy) {
+  const lines = [
+    "=".repeat(72),
+    "  OPENFLASH STUDIO — DUMP COMPARISON & REPAIR REPORT",
+    "=".repeat(72),
+    `  Strategy:       ${strategy}`,
+    `  File size:      ${stats.totalSize.toLocaleString()} bytes`,
+    `  Files compared: ${dumps.length}`,
+  ];
+  for (let i = 0; i < dumps.length; i++) {
+    lines.push(`    [${i + 1}] ${dumps[i].name}`);
+  }
+  lines.push("");
+  if (strategy === "crc-guided") {
+    lines.push(`  Pages taken from CRC-good copy: ${stats.takenGoodPages.toLocaleString()}`);
+    lines.push(`  Pages needing majority vote:    ${stats.majorityPages.toLocaleString()}`);
+  }
+  lines.push(`  Byte positions with disagreement: ${stats.totalDifferences.toLocaleString()}`);
+  lines.push(`  Resolved by majority vote:        ${stats.majorityFixes.toLocaleString()}`);
+  lines.push(`  Unresolvable (tie / 2-file diff): ${stats.unresolvable.toLocaleString()}`);
+  const errPct = stats.totalSize ? (stats.totalDifferences / stats.totalSize) * 100 : 0;
+  lines.push(`  Disagreement rate:                ${errPct.toFixed(6)}%`);
+  lines.push("");
+  lines.push("  Per-file disagreement counts:");
+  for (let i = 0; i < dumps.length; i++) {
+    const ec = stats.perFileErrors[i];
+    const pct = stats.totalSize ? (ec / stats.totalSize) * 100 : 0;
+    lines.push(`    [${i + 1}] ${dumps[i].name}: ${ec.toLocaleString()} bytes (${pct.toFixed(6)}%)`);
+  }
+  if (stats.diffSamples.length) {
+    lines.push("");
+    const hdr = dumps.map((_, i) => `[${i + 1}]`).join("  ");
+    lines.push(`  ${"Offset".padStart(10)}  ${hdr}  Result  Status`);
+    for (const s of stats.diffSamples.slice(0, 200)) {
+      const vals = s.values.map((v) => v.toString(16).toUpperCase().padStart(2, "0")).join("   ");
+      const res = s.result.toString(16).toUpperCase().padStart(2, "0");
+      const st = s.resolved ? "FIXED" : "UNRESOLVED";
+      lines.push(`  0x${s.offset.toString(16).toUpperCase().padStart(8, "0")}  ${vals}  ${res}      ${st}`);
+    }
+    if (stats.totalDifferences > Math.min(200, stats.diffSamples.length)) {
+      lines.push(`  ... (${stats.totalDifferences - Math.min(200, stats.diffSamples.length)} more differences)`);
+    }
+  }
+  lines.push("=".repeat(72));
+  return lines.join("\n");
+}
+
+export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
+  if (!Array.isArray(dumps) || dumps.length < 2) {
+    throw new Error("Need at least 2 dumps to compare or repair");
+  }
+  const numFiles = dumps.length;
+  const totalSize = dumps[0].data.length;
+  for (let i = 1; i < numFiles; i++) {
+    if (dumps[i].data.length !== totalSize) {
+      throw new Error(`Dump sizes differ: ${dumps[0].name} (${totalSize} B) vs ${dumps[i].name} (${dumps[i].data.length} B)`);
+    }
+  }
+  const badSets = dumps.map((d) => new Set(d.badPages || []));
+  const anyBad = badSets.some((s) => s.size > 0);
+  const chosen = strategy === "auto"
+    ? (anyBad && pageSize > 0 ? "crc-guided" : "majority")
+    : strategy;
+  if (chosen !== "crc-guided" && chosen !== "majority") {
+    throw new Error(`Unknown repair strategy: ${chosen}`);
+  }
+  if (chosen === "crc-guided") {
+    if (!pageSize || pageSize <= 0) {
+      throw new Error("CRC-guided repair requires a positive pageSize");
+    }
+    if (totalSize % pageSize !== 0) {
+      throw new Error(`File size ${totalSize} is not a multiple of page size ${pageSize}`);
+    }
+  }
+
+  const repairedData = new Uint8Array(totalSize);
+  const perFileErrors = new Array(numFiles).fill(0);
+  const diffSamples = [];
+  const counts = new Uint16Array(256);
+  const touched = [];
+  const byteVals = new Array(numFiles);
+
+  let takenGoodPages = 0;
+  let majorityPages = 0;
+  let totalDifferences = 0;
+  let majorityFixes = 0;
+  let unresolvable = 0;
+
+  if (chosen === "crc-guided") {
+    const totalPages = totalSize / pageSize;
+    for (let p = 0; p < totalPages; p++) {
+      const pOff = p * pageSize;
+      let src = -1;
+      for (let f = 0; f < numFiles; f++) {
+        if (!badSets[f].has(p)) {
+          src = f;
+          break;
+        }
+      }
+      if (src >= 0) {
+        takenGoodPages++;
+        repairedData.set(dumps[src].data.subarray(pOff, pOff + pageSize), pOff);
+        for (let i = 0; i < pageSize; i++) {
+          const absOff = pOff + i;
+          const outVal = repairedData[absOff];
+          let diff = false;
+          for (let f = 0; f < numFiles; f++) {
+            const bv = dumps[f].data[absOff];
+            byteVals[f] = bv;
+            if (bv !== outVal) {
+              perFileErrors[f]++;
+              diff = true;
+            }
+          }
+          if (diff) {
+            totalDifferences++;
+            if (diffSamples.length < MAX_DIFF_SAMPLES) {
+              diffSamples.push({ offset: absOff, values: byteVals.slice(), result: outVal, resolved: true });
+            }
+          }
+        }
+      } else {
+        majorityPages++;
+        const variants = dumps.map((d) => d.data.subarray(pOff, pOff + pageSize));
+        const majPage = majorityBytes(variants);
+        repairedData.set(majPage, pOff);
+        for (let i = 0; i < pageSize; i++) {
+          const absOff = pOff + i;
+          for (let f = 0; f < numFiles; f++) byteVals[f] = dumps[f].data[absOff];
+          const res = resolveConsensusByte(byteVals, counts, touched);
+          if (!res.agreed) {
+            totalDifferences++;
+            if (res.resolved) majorityFixes++;
+            else unresolvable++;
+            const outVal = majPage[i];
+            for (let f = 0; f < numFiles; f++) {
+              if (byteVals[f] !== outVal) perFileErrors[f]++;
+            }
+            if (diffSamples.length < MAX_DIFF_SAMPLES) {
+              diffSamples.push({ offset: absOff, values: byteVals.slice(), result: outVal, resolved: res.resolved });
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < totalSize; i++) {
+      const first = dumps[0].data[i];
+      let allSame = true;
+      for (let f = 1; f < numFiles; f++) {
+        if (dumps[f].data[i] !== first) {
+          allSame = false;
+          break;
+        }
+      }
+      if (allSame) {
+        repairedData[i] = first;
+        continue;
+      }
+      for (let f = 0; f < numFiles; f++) byteVals[f] = dumps[f].data[i];
+      const res = resolveConsensusByte(byteVals, counts, touched);
+      repairedData[i] = res.value;
+      totalDifferences++;
+      if (res.resolved) majorityFixes++;
+      else unresolvable++;
+      for (let f = 0; f < numFiles; f++) {
+        if (byteVals[f] !== res.value) perFileErrors[f]++;
+      }
+      if (diffSamples.length < MAX_DIFF_SAMPLES) {
+        diffSamples.push({ offset: i, values: byteVals.slice(), result: res.value, resolved: res.resolved });
+      }
+    }
+  }
+
+  const stats = {
+    strategy: chosen,
+    totalSize,
+    takenGoodPages,
+    majorityPages,
+    totalDifferences,
+    majorityFixes,
+    unresolvable,
+    perFileErrors,
+    diffSamples,
+  };
+  return {
+    repairedData,
+    ...stats,
+    reportText: formatRepairReport(stats, dumps, chosen),
+  };
+}
+
+function entropyFromCounts(counts, len) {
+  if (len <= 0) return 0;
+  let h = 0;
+  for (let i = 0; i < 256; i++) {
+    const c = counts[i];
+    if (!c) continue;
+    const p = c / len;
+    h -= p * Math.log2(p);
+  }
+  return h;
+}
+
+export function computeTriage(data, { pageSize = 0, pagesPerBlock = 0, chunkSize = 65536, maxHits = 256 } = {}) {
+  const size = data.length;
+  if (size === 0) {
+    return {
+      size: 0,
+      overallEntropy: 0,
+      minEntropy: 0,
+      maxEntropy: 0,
+      erasedPct: 0,
+      zeroPct: 0,
+      entropySeries: [],
+      planesCheck: null,
+      signatures: [],
+    };
+  }
+
+  const totalCounts = new Float64Array(256);
+  const chunkCounts = new Uint32Array(256);
+  const totalChunks = Math.ceil(size / chunkSize);
+  const bucketStride = Math.max(1, Math.ceil(totalChunks / MAX_ENTROPY_BUCKETS));
+  const entropySeries = [];
+
+  let minEntropy = Infinity;
+  let maxEntropy = -Infinity;
+  let bucketOffset = 0;
+  let bucketBytes = 0;
+  let bucketErased = 0;
+  let bucketEntSum = 0;
+  let bucketChunkCount = 0;
+
+  for (let off = 0, ci = 0; off < size; off += chunkSize, ci++) {
+    const end = Math.min(size, off + chunkSize);
+    const len = end - off;
+    chunkCounts.fill(0);
+    for (let i = off; i < end; i++) chunkCounts[data[i]]++;
+    for (let b = 0; b < 256; b++) totalCounts[b] += chunkCounts[b];
+
+    const h = entropyFromCounts(chunkCounts, len);
+    if (h < minEntropy) minEntropy = h;
+    if (h > maxEntropy) maxEntropy = h;
+
+    if (bucketChunkCount === 0) bucketOffset = off;
+    bucketBytes += len;
+    bucketErased += chunkCounts[0xff];
+    bucketEntSum += h * len;
+    bucketChunkCount++;
+
+    if (bucketChunkCount === bucketStride || end === size) {
+      entropySeries.push({
+        offset: bucketOffset,
+        length: bucketBytes,
+        entropy: bucketEntSum / bucketBytes,
+        erasedPct: (100 * bucketErased) / bucketBytes,
+      });
+      bucketBytes = 0;
+      bucketErased = 0;
+      bucketEntSum = 0;
+      bucketChunkCount = 0;
+    }
+  }
+
+  let overallEntropy = 0;
+  for (let i = 0; i < 256; i++) {
+    const c = totalCounts[i];
+    if (!c) continue;
+    const p = c / size;
+    overallEntropy -= p * Math.log2(p);
+  }
+  const erasedPct = (100 * totalCounts[0xff]) / size;
+  const zeroPct = (100 * totalCounts[0x00]) / size;
+
+  let planesCheck = null;
+  if (pageSize > 0 && pagesPerBlock > 0 && size >= pageSize * pagesPerBlock * 2) {
+    const res = classifyOddBlocks(data, pageSize, pagesPerBlock);
+    planesCheck = {
+      affected: res.affected.length,
+      clean: res.clean.length,
+      inconclusive: res.inconclusive.length,
+      firstAffected: res.affected.slice(0, 10),
+    };
+  }
+
+  const signatures = scanSignatures(data, maxHits, 512);
+  return {
+    size,
+    overallEntropy,
+    minEntropy,
+    maxEntropy,
+    erasedPct,
+    zeroPct,
+    entropySeries,
+    planesCheck,
+    signatures,
+  };
+}
+
+export function carveSlice(data, offset, length) {
+  const start = Math.max(0, Math.min(data.length, Math.floor(offset)));
+  const len = Math.max(0, Math.floor(length));
+  const end = Math.min(data.length, start + len);
+  return data.slice(start, end);
+}
+
+export function findPattern(data, needleBytes, startOffset = 0) {
+  if (!needleBytes || needleBytes.length === 0) return -1;
+  const nLen = needleBytes.length;
+  const limit = data.length - nLen;
+  const start = Math.max(0, Math.floor(startOffset));
+  const first = needleBytes[0];
+  for (let i = start; i <= limit; i++) {
+    if (data[i] !== first) continue;
+    let ok = true;
+    for (let j = 1; j < nLen; j++) {
+      if (data[i + j] !== needleBytes[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+export function parseSearchBytes(query, mode = "hex") {
+  const trimmed = (query || "").trim();
+  if (!trimmed) return new Uint8Array(0);
+  if (mode === "ascii") {
+    return new TextEncoder().encode(trimmed);
+  }
+  const clean = trimmed.replace(/0x/gi, "").replace(/[\s,_-]+/g, "");
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error("Enter an even number of hex digits (e.g. 55 42 49 23)");
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}

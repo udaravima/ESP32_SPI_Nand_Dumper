@@ -16,14 +16,25 @@ jobs:
           python-version: "3.11"
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
-      # The resident profile table and the golden blobs are committed; fail if
-      # db/ changed without regenerating them.
-      - name: Generated profile table is up to date
+      # The resident profile table, golden blobs, and web catalog are committed;
+      # fail if db/ changed without regenerating them.
+      - name: Generated profile table and web catalog are up to date
         run: |
           python tools/chipdb.py
           python tools/gen_profiles.py
           python tools/gen_profiles.py --golden
-          git diff --exit-code src/nand_profiles_generated.h test/test_profile/golden_blobs.h
+          python tools/gen_web_catalog.py
+          git diff --exit-code src/nand_profiles_generated.h test/test_profile/golden_blobs.h web/chips_catalog.json
+
+  web:
+    name: Web UI tests (node --test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test web/*.test.mjs
 
   native:
     name: Native tests (pio test -e native)

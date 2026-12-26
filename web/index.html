@@ -4,97 +4,528 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>ESP32 Flash Tool — WebSerial Bench</title>
+  <script>
+    try {
+      const s = localStorage.getItem("color-scheme");
+      if (s === "light" || s === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
+    } catch {}
+  </script>
+  <title>OpenFlash Studio — ESP32 Flash Workbench</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
+  <a href="#workspace-main" class="skip-link visually-hidden">Skip to workspace</a>
+
   <header class="topbar">
-    <div>
-      <h1>ESP32 Flash Tool</h1>
-      <p class="subtitle">Zero-install WebSerial client for SPI NAND, SPI NOR &amp; serial EEPROMs</p>
+    <div class="brand">
+      <h1>OpenFlash Studio</h1>
+      <span id="conn-pill" class="pill pill-offline">Offline Workbench</span>
     </div>
-    <button id="btn-connect" class="primary" type="button">Connect USB-Serial</button>
+
+    <div class="telemetry-strip" aria-label="Carrier telemetry">
+      <span class="tel-badge" id="tel-vtgt" title="Target supply voltage">V_TGT —</span>
+      <span class="tel-badge" id="tel-vbat" title="Battery voltage">VBAT —</span>
+      <span class="tel-badge" id="tel-rw" title="Hardware write-protect interlock">RO/RW —</span>
+    </div>
+
+    <div class="topbar-actions">
+      <input id="file-quick-input" type="file" accept=".bin,.img,.rom,.dump,.json" multiple hidden>
+      <button id="btn-load-file" type="button">Load .bin</button>
+      <button id="btn-power-cycle" type="button" disabled title="Power-cycle target rail for 700 ms">Power cycle</button>
+      <button id="btn-mute" type="button" disabled title="Toggle carrier piezo buzzer">Mute</button>
+      <button id="btn-refresh-tel" type="button" disabled title="Refresh telemetry and chip info">Refresh</button>
+      <button id="btn-theme" type="button" aria-label="Toggle color theme" title="Switch light or dark theme">
+        <span class="theme-label-dark">Dark</span>
+        <span class="theme-label-light">Light</span>
+      </button>
+      <button id="btn-connect" class="primary" type="button">Connect USB-Serial</button>
+    </div>
   </header>
 
-  <main>
-    <p id="status" class="status" role="status" aria-live="polite">
-      Not connected. Click <strong>Connect USB-Serial</strong> to open an <code>NBIN</code> binary session.
-    </p>
+  <nav class="tabbar-wrap" aria-label="Workspace tabs">
+    <div id="tablist" class="tablist" role="tablist" aria-label="OpenFlash Studio workspaces">
+      <button type="button" role="tab" id="tab-identify" aria-selected="true" data-panel="panel-identify">Identify &amp; Chip DB</button>
+      <button type="button" role="tab" id="tab-dump" aria-selected="false" tabindex="-1" data-panel="panel-dump">Dump &amp; Heal</button>
+      <button type="button" role="tab" id="tab-hex" aria-selected="false" tabindex="-1" data-panel="panel-hex">Hex &amp; OOB Inspector</button>
+      <button type="button" role="tab" id="tab-verify" aria-selected="false" tabindex="-1" data-panel="panel-verify">Verify, Diff &amp; Repair</button>
+      <button type="button" role="tab" id="tab-triage" aria-selected="false" tabindex="-1" data-panel="panel-triage">Firmware Triage &amp; Carve</button>
+      <button type="button" role="tab" id="tab-uart" aria-selected="false" tabindex="-1" data-panel="panel-uart">Target UART Console</button>
+    </div>
+  </nav>
 
-    <section id="browser-warning" class="card warning" hidden>
-      <h2>WebSerial Unavailable</h2>
-      <p>This browser does not expose <code>navigator.serial</code>. Use Chrome, Edge, or Brave on desktop, or run <code>python3 dump.py --serial /dev/ttyACM0</code>.</p>
-    </section>
+  <main id="workspace-main" tabindex="-1">
+    <div class="status-bar">
+      <p id="status" class="status-text" role="status" aria-live="polite">
+        Ready. Connect an ESP32 over USB-Serial or load a local .bin dump to inspect offline.
+      </p>
+      <span id="active-file-badge" class="mono muted">No dump loaded</span>
+    </div>
 
-    <section class="grid">
-      <div class="card">
-        <h2>Detected Chip</h2>
-        <dl class="kv">
-          <dt>Name</dt><dd id="chip-name">—</dd>
-          <dt>Family</dt><dd id="chip-family">—</dd>
-          <dt>State</dt><dd id="chip-state">—</dd>
-          <dt>ID (NAND / NOR)</dt><dd id="chip-id">—</dd>
-          <dt>Session / Schema</dt><dd id="chip-ver">—</dd>
-        </dl>
-      </div>
+    <div id="browser-warning" class="banner banner-warn" hidden>
+      WebSerial is unavailable in this browser. Offline analysis works everywhere; use Chrome, Edge, or Brave on desktop to connect over USB-Serial.
+    </div>
 
-      <div class="card">
-        <h2>Runtime Config (Session v5 <code>'C'</code>)</h2>
-        <form id="cfg-form" class="form-grid">
-          <label>SPI Clock (Hz)
-            <select id="cfg-clock">
-              <option value="1000000">1 MHz</option>
-              <option value="2000000">2 MHz</option>
-              <option value="4000000">4 MHz</option>
-              <option value="10000000">10 MHz</option>
-              <option value="20000000">20 MHz</option>
-              <option value="40000000">40 MHz</option>
-            </select>
-          </label>
-          <label>Batch Pages
-            <input id="cfg-batch" type="number" min="1" max="64" value="8">
-          </label>
-          <label class="inline"><input id="cfg-quad" type="checkbox"> Quad (x4)</label>
-          <label class="inline"><input id="cfg-ecc" type="checkbox"> On-die ECC</label>
-          <label class="inline"><input id="cfg-verify" type="checkbox" checked> Double-read verify</label>
-          <button id="btn-apply-cfg" type="submit" disabled>Apply Config</button>
-        </form>
-      </div>
-    </section>
+    <div class="panels">
+      <!-- TAB 1: IDENTIFY & CHIP DB -->
+      <section id="panel-identify" role="tabpanel" aria-labelledby="tab-identify" tabindex="0">
+        <div class="panel-body">
+          <div class="grid-2">
+            <div class="card">
+              <h2>Active chip &amp; session</h2>
+              <dl class="kv">
+                <dt>Chip name</dt><dd id="chip-name" class="mono">—</dd>
+                <dt>Family</dt><dd id="chip-family" class="mono">—</dd>
+                <dt>State / source</dt><dd id="chip-state" class="mono">—</dd>
+                <dt>JEDEC ID (NAND / NOR)</dt><dd id="chip-id" class="mono">—</dd>
+                <dt>Geometry</dt><dd id="chip-geom" class="mono">—</dd>
+                <dt>BBM / OOB rule</dt><dd id="chip-bbm" class="mono">—</dd>
+                <dt>Session / schema</dt><dd id="chip-ver" class="mono">—</dd>
+              </dl>
+              <div class="actions mt-sm">
+                <button id="btn-ident-refresh" type="button" disabled>Re-identify chip</button>
+                <button id="btn-auto-match" type="button" disabled>Match in catalog</button>
+              </div>
+            </div>
 
-    <section class="card">
-      <h2>Extract &amp; Repair</h2>
-      <div class="actions">
-        <button id="btn-dump" class="primary" type="button" disabled>Full Dump ('G')</button>
-        <label class="compact">Start <input id="range-start" type="number" min="0" value="0"></label>
-        <label class="compact">Pages <input id="range-count" type="number" min="1" value="64"></label>
-        <button id="btn-range" type="button" disabled>Range Peek ('R')</button>
-        <button id="btn-heal" type="button" disabled>Heal Bad Pages ('X')</button>
-      </div>
-      <div class="progress-wrap">
-        <label for="dump-progress">Transfer progress</label>
-        <progress id="dump-progress" max="100" value="0"></progress>
-        <span id="dump-progress-text" class="mono">0 / 0 pages</span>
-      </div>
-    </section>
+            <div class="card">
+              <div class="card-head">
+                <h2>Wiring &amp; clip guide</h2>
+                <div class="segmented" role="group" aria-label="Pinout diagram selector">
+                  <button type="button" class="seg-btn" data-pinout="j2" aria-pressed="true">Carrier J2/J5</button>
+                  <button type="button" class="seg-btn" data-pinout="soic8" aria-pressed="false">SOIC-8 SPI</button>
+                  <button type="button" class="seg-btn" data-pinout="i2c" aria-pressed="false">I2C 24xx</button>
+                </div>
+              </div>
+              <div id="pinout-host" class="pinout-host"></div>
+            </div>
+          </div>
 
-    <section class="card">
-      <h2>Instant Triage &amp; Downloads</h2>
-      <dl class="kv">
-        <dt>Size</dt><dd id="tri-size" class="mono">—</dd>
-        <dt>SHA-256</dt><dd id="tri-sha" class="mono">—</dd>
-        <dt>Entropy</dt><dd id="tri-entropy" class="mono">—</dd>
-        <dt>Bad CRC Pages</dt><dd id="tri-bad" class="mono">—</dd>
-        <dt>Plane Check</dt><dd id="tri-planes" class="mono">—</dd>
-        <dt>Signatures</dt><dd id="tri-sigs" class="mono">—</dd>
-      </dl>
-      <div class="actions">
-        <button id="btn-dl-bin" type="button" disabled>Download .bin</button>
-        <button id="btn-dl-meta" type="button" disabled>Download .meta.json</button>
-        <button id="btn-dl-bad" type="button" disabled>Download .badpages.json</button>
-      </div>
-    </section>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 id="chipdb-heading">Chip database catalog</h2>
+                <p class="hint" id="chipdb-count">Loading catalog…</p>
+              </div>
+              <div class="filters">
+                <label class="field-inline">
+                  <span class="visually-hidden">Search chips</span>
+                  <input id="db-search" type="search" placeholder="Search name, alias, or hex ID (e.g. 2C 24)">
+                </label>
+                <label class="field-inline">
+                  <span class="visually-hidden">Filter by family</span>
+                  <select id="db-family">
+                    <option value="">All families</option>
+                    <option value="spi-nand">SPI NAND</option>
+                    <option value="spi-nor">SPI NOR</option>
+                    <option value="i2c-eeprom">I2C EEPROM</option>
+                    <option value="spi-eeprom">SPI EEPROM</option>
+                  </select>
+                </label>
+                <label class="check-inline">
+                  <input id="db-resident" type="checkbox">
+                  <span>Resident only</span>
+                </label>
+              </div>
+            </div>
+
+            <div tabindex="0" role="region" aria-labelledby="chipdb-heading" class="table-wrapper">
+              <table class="data-table chipdb-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Part name</th>
+                    <th scope="col">Family</th>
+                    <th scope="col">JEDEC ID</th>
+                    <th scope="col">Size</th>
+                    <th scope="col">Page / Spare</th>
+                    <th scope="col">VCC</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="db-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: DUMP & HEAL -->
+      <section id="panel-dump" role="tabpanel" aria-labelledby="tab-dump" hidden="until-found">
+        <div class="panel-body">
+          <div class="grid-2">
+            <div class="card">
+              <h2>Runtime configuration (Session v5 <code>'C'</code>)</h2>
+              <form id="cfg-form" class="form-grid">
+                <div class="field">
+                  <label for="cfg-clock">SPI clock</label>
+                  <select id="cfg-clock">
+                    <option value="1000000">1 MHz</option>
+                    <option value="2000000">2 MHz</option>
+                    <option value="4000000">4 MHz</option>
+                    <option value="5000000">5 MHz</option>
+                    <option value="10000000">10 MHz</option>
+                    <option value="20000000">20 MHz</option>
+                    <option value="40000000">40 MHz</option>
+                    <option value="80000000">80 MHz</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfg-batch">Batch pages</label>
+                  <input id="cfg-batch" type="number" min="1" max="64" value="8">
+                </div>
+                <div class="field">
+                  <label for="cfg-retries">Max retries</label>
+                  <input id="cfg-retries" type="number" min="0" max="100" value="3">
+                </div>
+                <div class="field">
+                  <label for="dump-copies">Multi-dump passes</label>
+                  <select id="dump-copies">
+                    <option value="1">1× single dump</option>
+                    <option value="2">2× compare</option>
+                    <option value="3">3× majority vote</option>
+                  </select>
+                </div>
+                <div class="checks-row span-2">
+                  <label class="check-inline"><input id="cfg-quad" type="checkbox"><span>Quad (x4)</span></label>
+                  <label class="check-inline"><input id="cfg-ecc" type="checkbox"><span>On-die ECC</span></label>
+                  <label class="check-inline"><input id="cfg-verify" type="checkbox" checked><span>Double-read verify</span></label>
+                </div>
+                <div class="actions span-2">
+                  <button id="btn-apply-cfg" type="submit" disabled>Apply config</button>
+                  <button id="btn-calibrate" type="button" disabled>Auto-calibrate clock ('K')</button>
+                </div>
+              </form>
+              <div id="cal-results" class="cal-results" hidden></div>
+            </div>
+
+            <div class="card">
+              <h2>Capture &amp; selective healing</h2>
+              <div class="actions">
+                <button id="btn-dump" class="primary" type="button" disabled>Full dump ('G')</button>
+                <button id="btn-heal" type="button" disabled>Heal bad pages ('X')</button>
+              </div>
+              <div class="range-row mt-sm">
+                <label class="field-compact" for="range-start">Start page
+                  <input id="range-start" type="number" min="0" value="0">
+                </label>
+                <label class="field-compact" for="range-count">Page count
+                  <input id="range-count" type="number" min="1" value="64">
+                </label>
+                <button id="btn-range" type="button" disabled>Range peek ('R')</button>
+              </div>
+              <div class="progress-wrap">
+                <progress id="dump-progress" max="100" value="0" aria-label="Dump transfer progress"></progress>
+                <span id="dump-progress-text" class="mono">0 / 0 pages</span>
+                <span id="dump-speed-text" class="mono muted">0.00 MB/s</span>
+              </div>
+              <canvas id="speed-canvas" class="spark-canvas" width="520" height="72" role="img" aria-label="Live transfer speed graph"></canvas>
+              <div class="actions mt-sm">
+                <button id="btn-dl-bin" type="button" disabled>Download .bin</button>
+                <button id="btn-dl-meta" type="button" disabled>Download .meta.json</button>
+                <button id="btn-dl-bad" type="button" disabled>Download .badpages.json</button>
+              </div>
+            </div>
+          </div>
+
+          <figure class="card">
+            <div class="card-head">
+              <h2>Page health heatmap</h2>
+              <div class="legend">
+                <span><i class="swatch sw-ok"></i>CRC OK</span>
+                <span><i class="swatch sw-warn"></i>Healed</span>
+                <span><i class="swatch sw-bad"></i>CRC bad</span>
+                <span><i class="swatch sw-off"></i>Unverified / offline</span>
+              </div>
+            </div>
+            <div class="heatmap-wrap">
+              <canvas id="heatmap-canvas" class="heatmap-canvas" width="960" height="192" role="img" aria-label="Page health heatmap showing CRC status per page"></canvas>
+              <div id="heatmap-tooltip" class="canvas-tooltip" hidden></div>
+            </div>
+            <figcaption id="heatmap-caption" class="hint mt-sm">
+              Load a dump or start a capture to populate the page map. Click any cell to inspect that page in the Hex &amp; OOB Inspector.
+            </figcaption>
+            <div id="badpages-preview" class="mono muted mt-xs"></div>
+          </figure>
+        </div>
+      </section>
+
+      <!-- TAB 3: HEX & OOB INSPECTOR -->
+      <section id="panel-hex" role="tabpanel" aria-labelledby="tab-hex" hidden="until-found">
+        <div class="panel-body">
+          <div class="card">
+            <div class="hex-toolbar">
+              <div class="jump-group">
+                <label class="field-compact" for="hex-jump-off">Offset
+                  <input id="hex-jump-off" type="text" placeholder="0x0000" size="10">
+                </label>
+                <button id="btn-jump-off" type="button">Go</button>
+              </div>
+              <div class="jump-group">
+                <label class="field-compact" for="hex-jump-page">Page
+                  <input id="hex-jump-page" type="number" min="0" value="0" class="w-num">
+                </label>
+                <button id="btn-jump-page" type="button">Go</button>
+              </div>
+              <div class="jump-group">
+                <label class="field-compact" for="hex-jump-blk">Block
+                  <input id="hex-jump-blk" type="number" min="0" value="0" class="w-num">
+                </label>
+                <button id="btn-jump-blk" type="button">Go</button>
+              </div>
+              <div class="jump-group">
+                <label class="visually-hidden" for="hex-search">Search bytes</label>
+                <input id="hex-search" type="search" placeholder="55 42 49 23" size="16">
+                <label class="visually-hidden" for="hex-search-mode">Search mode</label>
+                <select id="hex-search-mode">
+                  <option value="hex">Hex</option>
+                  <option value="ascii">ASCII</option>
+                </select>
+                <button id="btn-hex-find" type="button">Find next</button>
+              </div>
+              <button id="btn-strip-oob" type="button" disabled>Strip ECC/OOB</button>
+            </div>
+
+            <div class="hex-meta-row">
+              <span id="hex-geom-info" class="mono muted">Geometry: unknown (raw byte view)</span>
+              <div class="legend">
+                <span><i class="swatch sw-main"></i>Main</span>
+                <span><i class="swatch sw-oob"></i>Spare / OOB</span>
+                <span><i class="swatch sw-bbm-ok"></i>BBM good</span>
+                <span><i class="swatch sw-bbm-bad"></i>BBM bad</span>
+                <span><i class="swatch sw-erased"></i>0xFF</span>
+              </div>
+            </div>
+
+            <div id="hex-container" class="hex-container"></div>
+
+            <div id="byte-decode" class="decode-bar mono" aria-label="Selected byte decoder">
+              <span>Offset: <strong id="dec-off">—</strong></span>
+              <span>Page: <strong id="dec-page">—</strong></span>
+              <span>Block: <strong id="dec-blk">—</strong></span>
+              <span>Region: <strong id="dec-reg">—</strong></span>
+              <span>u8: <strong id="dec-u8">—</strong></span>
+              <span>u16 LE/BE: <strong id="dec-u16">—</strong></span>
+              <span>u32 LE/BE: <strong id="dec-u32">—</strong></span>
+              <span>Bin: <strong id="dec-bin">—</strong></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: VERIFY, DIFF & REPAIR -->
+      <section id="panel-verify" role="tabpanel" aria-labelledby="tab-verify" hidden="until-found">
+        <div class="panel-body">
+          <div class="grid-2">
+            <div class="card">
+              <h2>Active dump integrity &amp; 2-plane check</h2>
+              <dl class="kv">
+                <dt>Size</dt><dd id="ver-size" class="mono">—</dd>
+                <dt>SHA-256</dt><dd id="ver-sha" class="mono break-all">—</dd>
+                <dt>Bad CRC pages</dt><dd id="ver-bad" class="mono">—</dd>
+                <dt>2-plane aliasing</dt><dd id="ver-planes" class="mono">—</dd>
+              </dl>
+              <div class="plane-gauge-wrap mt-sm">
+                <div class="plane-gauge" id="plane-gauge" aria-label="Odd block plane-aliasing breakdown">
+                  <div id="pg-clean" class="pg-seg pg-ok" style="width: 0%"></div>
+                  <div id="pg-inc" class="pg-seg pg-inc" style="width: 0%"></div>
+                  <div id="pg-aff" class="pg-seg pg-bad" style="width: 0%"></div>
+                </div>
+                <p id="plane-detail" class="hint">Requires NAND geometry (page size and pages per block) with at least two blocks.</p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Repair slots (2–5 dumps)</h2>
+                <div class="actions">
+                  <input id="repair-files-input" type="file" accept=".bin,.img,.rom,.dump,.json" multiple hidden>
+                  <button id="btn-add-repair" type="button">Add dump(s)</button>
+                  <button id="btn-clear-repair" type="button" disabled>Clear</button>
+                </div>
+              </div>
+              <div id="repair-dropzone" class="dropzone" tabindex="0">
+                Drop 2–5 <code>.bin</code> files here (plus optional <code>.badpages.json</code> / <code>.meta.json</code> sidecars)
+              </div>
+              <ul id="repair-list" class="slot-list"></ul>
+              <div class="actions mt-sm">
+                <label class="field-compact" for="repair-strategy">Strategy
+                  <select id="repair-strategy">
+                    <option value="auto">Auto (CRC then majority)</option>
+                    <option value="crc-guided">CRC-guided</option>
+                    <option value="majority">Byte majority vote</option>
+                  </select>
+                </label>
+                <button id="btn-run-repair" class="primary" type="button" disabled>Compare &amp; repair</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" id="repair-results-card">
+            <div class="card-head">
+              <h2 id="diff-heading">Comparison results</h2>
+              <div class="actions">
+                <button id="btn-load-repaired" type="button" disabled>Inspect repaired dump</button>
+                <button id="btn-dl-repaired" type="button" disabled>Download repaired .bin</button>
+                <button id="btn-dl-report" type="button" disabled>Download report .txt</button>
+              </div>
+            </div>
+            <p id="repair-summary" class="hint">Add at least two equal-sized dumps and click Compare &amp; repair.</p>
+            <div tabindex="0" role="region" aria-labelledby="diff-heading" class="table-wrapper mt-sm">
+              <table class="data-table diff-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Offset</th>
+                    <th scope="col">Values across dumps</th>
+                    <th scope="col">Consensus</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="diff-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: FIRMWARE TRIAGE & CARVE -->
+      <section id="panel-triage" role="tabpanel" aria-labelledby="tab-triage" hidden="until-found">
+        <div class="panel-body">
+          <div class="card">
+            <div class="card-head">
+              <h2>Triage summary</h2>
+              <div class="actions">
+                <button id="btn-run-triage" type="button" disabled>Re-run triage</button>
+                <button id="btn-dl-triage" type="button" disabled>Export JSON</button>
+              </div>
+            </div>
+            <div class="metrics-strip">
+              <div class="metric"><span class="metric-label">Size</span><strong id="tri-size" class="mono">—</strong></div>
+              <div class="metric"><span class="metric-label">Overall entropy</span><strong id="tri-entropy" class="mono">—</strong></div>
+              <div class="metric"><span class="metric-label">Chunk range</span><strong id="tri-range" class="mono">—</strong></div>
+              <div class="metric"><span class="metric-label">Erased (0xFF)</span><strong id="tri-erased" class="mono">—</strong></div>
+              <div class="metric"><span class="metric-label">Zero (0x00)</span><strong id="tri-zero" class="mono">—</strong></div>
+              <div class="metric"><span class="metric-label">Signatures</span><strong id="tri-sig-count" class="mono">—</strong></div>
+            </div>
+            <p class="hint mt-xs">SHA-256: <span id="tri-sha" class="mono break-all">—</span></p>
+          </div>
+
+          <figure class="card">
+            <div class="card-head">
+              <h2>Shannon entropy map (0–8 bits/byte)</h2>
+              <div class="legend">
+                <span><i class="swatch sw-ent-line"></i>Entropy</span>
+                <span><i class="swatch sw-sig-mark"></i>Signature hit</span>
+              </div>
+            </div>
+            <div class="heatmap-wrap">
+              <canvas id="entropy-canvas" class="entropy-canvas" width="960" height="220" role="img" aria-label="Full-chip Shannon entropy waveform with signature markers"></canvas>
+              <div id="entropy-tooltip" class="canvas-tooltip" hidden></div>
+            </div>
+            <figcaption class="hint mt-sm">
+              Dashed guides mark erased space (&lt; 0.5), machine code (~5.5), and compressed/encrypted regions (&gt; 7.2). Click anywhere to jump to that offset in the Hex &amp; OOB Inspector.
+            </figcaption>
+          </figure>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 id="sigs-heading">Detected firmware signatures</h2>
+              <button id="btn-custom-carve" type="button" disabled>Carve custom range</button>
+            </div>
+            <div tabindex="0" role="region" aria-labelledby="sigs-heading" class="table-wrapper">
+              <table class="data-table sigs-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Offset</th>
+                    <th scope="col">Signature</th>
+                    <th scope="col">Description</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="sigs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: TARGET UART CONSOLE -->
+      <section id="panel-uart" role="tabpanel" aria-labelledby="tab-uart" hidden="until-found">
+        <div class="panel-body">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Target UART console (<code>[U]</code> bridge)</h2>
+                <p class="hint">Carrier v2.1 header <code>J5</code>: <code>GPIO43 TX</code>, <code>GPIO44 RX</code>, <code>GND</code> at 115200 8N1.</p>
+              </div>
+              <div class="actions">
+                <button id="btn-uart-enter" class="primary" type="button" disabled>Enter UART console</button>
+                <button id="btn-uart-exit" type="button" disabled>Exit (Ctrl+])</button>
+                <label class="check-inline"><input id="uart-ts" type="checkbox"><span>Timestamps</span></label>
+                <label class="check-inline"><input id="uart-scroll" type="checkbox" checked><span>Auto-scroll</span></label>
+                <button id="btn-uart-clear" type="button">Clear</button>
+                <button id="btn-uart-export" type="button">Export log</button>
+              </div>
+            </div>
+            <pre id="uart-log" class="uart-log" role="log" aria-live="off" aria-label="Target UART terminal output"></pre>
+            <form id="uart-form" class="uart-send-row">
+              <label class="visually-hidden" for="uart-input">Command to send</label>
+              <input id="uart-input" type="text" placeholder="Type command for target UART…" autocomplete="off" disabled>
+              <label class="visually-hidden" for="uart-eol">Line ending</label>
+              <select id="uart-eol" disabled>
+                <option value="\r\n">CRLF</option>
+                <option value="\n" selected>LF</option>
+                <option value="\r">CR</option>
+                <option value="">None</option>
+              </select>
+              <button id="btn-uart-send" type="submit" disabled>Send</button>
+              <button id="btn-uart-ctrlc" type="button" disabled title="Send 0x03">Ctrl+C</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
+
+  <!-- Chip Profile Detail Dialog -->
+  <dialog id="chip-dialog" closedby="any" aria-labelledby="chip-dlg-title">
+    <div class="dlg-head">
+      <h1 id="chip-dlg-title">Chip profile</h1>
+      <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
+    </div>
+    <dl id="chip-dlg-dl" class="kv"></dl>
+    <div class="actions mt-md">
+      <button id="btn-dlg-use-offline" type="button" autofocus>Use profile offline</button>
+      <button id="btn-dlg-stage-arm" class="primary" type="button" disabled>Stage &amp; arm on device ('P'/'A')</button>
+    </div>
+  </dialog>
+
+  <!-- Carve Slice Dialog -->
+  <dialog id="carve-dialog" closedby="any" aria-labelledby="carve-dlg-title">
+    <div class="dlg-head">
+      <h1 id="carve-dlg-title">Carve binary slice</h1>
+      <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
+    </div>
+    <form id="carve-form" class="form-grid">
+      <div class="field">
+        <label for="carve-start">Start offset (hex or dec)</label>
+        <input id="carve-start" type="text" value="0x0" required>
+      </div>
+      <div class="field">
+        <label for="carve-length">Length (bytes or 0x hex)</label>
+        <input id="carve-length" type="text" value="65536" required>
+      </div>
+      <div class="field span-2">
+        <label for="carve-name">Output filename</label>
+        <input id="carve-name" type="text" value="carved_slice.bin" required>
+      </div>
+      <div class="actions span-2">
+        <button id="btn-carve-dl" class="primary" type="submit">Download slice</button>
+      </div>
+    </form>
+  </dialog>
 
   <script type="module" src="./app.js"></script>
 </body>
