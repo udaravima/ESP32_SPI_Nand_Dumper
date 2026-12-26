@@ -45,9 +45,9 @@ Matches [src/board_pins.h](../../src/board_pins.h) (component-side up, **USB-C a
 ## PCB Layout Specs (v2.1)
 
 - **Dimensions:** `82.0 × 48.0 mm`, `2.0 mm` rounded corners, 2-layer `1.6 mm` FR-4, 1 oz Cu, 4× `M2.5` corner mounting holes.
-- **Traces & Vias:** `0.36 mm` power / `0.22 mm` signal (`0.18 mm` fine exit on 0.50 mm pitch `VSSOP-8` `U3`, `0.25 mm` neck-down on `U3.1`/`U3.8`), `0.55 mm` via / `0.25 mm` drill.
+- **Traces & Vias:** `0.45 mm` isolated `5V` `F.Cu` trunk (0 vias, `≥ 1.18 mm` from `J1R` and `≥ 1.46 mm` from `J1L.2–9`), `0.36 mm` other power / `0.22 mm` signal (`0.18 mm` fine exit on 0.50 mm pitch `VSSOP-8` `U3`, `0.25 mm` neck-down on `U3.1`/`U3.8`), `3W` (`0.66 mm`) clock spacing on `SPI_CLK`/`TGT_CLK` outside `2.2 mm` pad fanouts, `F.Cu`-preferred SPI bus, `0.55 mm` via / `0.25 mm` drill.
 - **Ground Plane:** Solid `B.Cu` GND pour with official `ANTENNA_KEEPOUT` rule area on both `F.Cu` and `B.Cu` under the `C3` antenna (`x=9.3..21.9 mm`, `y=0..7.2 mm`).
-- **Build Stats:** 61 footprints (`56` BOM/CPL populated, `J3` DNP, `H1..H4` mechanical), 620 segments, 138 vias, 26 SMD GND pads stitched directly to `B.Cu`.
+- **Build Stats:** 61 footprints (`56` BOM/CPL populated, `J3` DNP, `H1..H4` mechanical), 642 segments, 135 vias, 26 SMD GND pads stitched directly to `B.Cu`.
 
 ---
 

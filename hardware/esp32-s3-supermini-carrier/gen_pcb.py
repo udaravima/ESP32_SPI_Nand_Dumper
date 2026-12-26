@@ -43,12 +43,20 @@ NY = int(round(BOARD_H / GRID)) + 1
 SIG_W = 0.22
 FINE_W = 0.18
 PWR_W = 0.36
+FIVE_V_W = 0.45
 VIA_DIA = 0.55
 VIA_DRILL = 0.25
 CLEARANCE = 0.18
 PWR_CLEARANCE = 0.20
+CLK_CLEARANCE = 0.66     # 3W rule for 0.22 mm clock traces
+FIVE_V_SEG_CLR = 0.50    # keep F.Cu traces away from explicit 5V trunk
 
 POWER_NETS = {"5V", "VBAT_CELL", "VBAT", "V_SYS", "3V3", "3V3_TGT", "1V8_TGT", "V_SEL", "V_FUSED", "V_TGT"}
+CLK_NETS = {"SPI_CLK", "TGT_CLK"}
+HS_SPI_NETS = {
+    "SPI_CLK", "SPI_CS", "SPI_D0", "SPI_D1", "SPI_D2", "SPI_D3",
+    "TGT_CLK", "TGT_CS#", "TGT_D0", "TGT_D1", "TGT_D2", "TGT_D3",
+}
 GND_NET = "GND"
 
 FP_ROOT = pathlib.Path("/usr/share/kicad/footprints")
@@ -77,7 +85,7 @@ PLACEMENT: dict[str, tuple[float, float, float, float, float]] = {
     "D4":  (29.5, 9.2, 180.0, 0.0, 2.0),
     "R18": (29.0, 13.5, 0.0, 0.0, -1.5),
     "R19": (32.8, 13.5, 0.0, 0.0, -1.5),
-    "C10": (29.0, 16.4, 0.0, 0.0, -1.5),
+    "C10": (29.0, 16.4, 180.0, 0.0, -1.5),
 
     # Top power corridor: V_SYS -> dual AP2112K (3.3V & 1.8V) -> SW1 -> Q2/Q1 -> F1
     "C1":  (34.2, 7.2, 270.0, 2.5, 0.0),
@@ -414,8 +422,13 @@ def dist_pt_to_rect(px: float, py: float, rx: float, ry: float, rw: float, rh: f
 
 
 class Router:
-    def __init__(self, all_pads: list[PadInfo]):
+    def __init__(self, all_pads: list[PadInfo], code_to_name: dict[int, str] | None = None):
         self.all_pads = all_pads
+        self.code_to_name = code_to_name or {}
+        self.pad_pos_by_net: dict[int, list[tuple[float, float]]] = {}
+        for p in all_pads:
+            if p.net_code:
+                self.pad_pos_by_net.setdefault(p.net_code, []).append((p.x, p.y))
         self.segs: list[Seg] = []
         self.vias: list[Via] = []
 
@@ -445,13 +458,17 @@ class Router:
         self.vias.append(Via(x, y, VIA_DIA, VIA_DRILL, net))
 
     def build_blocked(self, net: int, width: float, is_pwr: bool = False,
-                      reserved_boxes: list[tuple[float, float, float, float, int]] | None = None) -> list[list[bytearray]]:
+                      reserved_boxes: list[tuple[float, float, float, float, int]] | None = None,
+                      clk_clr: float = CLK_CLEARANCE,
+                      enforce_5v_clr: bool = True) -> list[list[bytearray]]:
         half_w = width * 0.5
+        net_name = self.code_to_name.get(net, "")
         clr_val = PWR_CLEARANCE if is_pwr else CLEARANCE
         pad_clr = half_w + clr_val
         seg_clr_extra = half_w + clr_val
         via_clr = half_w + VIA_DIA * 0.5 + clr_val
         blocked = [[bytearray(NX) for _ in range(NY)] for _ in range(2)]
+        my_pads = self.pad_pos_by_net.get(net, [])
 
         edge_m = max(0.50, half_w + 0.32)
         for gy in range(NY):
@@ -488,18 +505,37 @@ class Router:
             if s.net == net:
                 continue
             li = 0 if s.layer == "F.Cu" else 1
+            s_name = self.code_to_name.get(s.net, "")
+            s_is_pwr = s_name in POWER_NETS
             clr = seg_clr_extra + s.w * 0.5
             if s.w >= PWR_W - 0.01:
                 clr = max(clr, half_w + PWR_CLEARANCE + s.w * 0.5)
-            min_x = max(0, int(math.floor((min(s.x1, s.x2) - clr) / GRID)))
-            max_x = min(NX - 1, int(math.ceil((max(s.x1, s.x2) + clr) / GRID)))
-            min_y = max(0, int(math.floor((min(s.y1, s.y2) - clr) / GRID)))
-            max_y = min(NY - 1, int(math.ceil((max(s.y1, s.y2) + clr) / GRID)))
+            if enforce_5v_clr and (net_name == "5V" or s_name == "5V"):
+                clr = max(clr, half_w + FIVE_V_SEG_CLR + s.w * 0.5)
+            use_clk_clr = (
+                clk_clr > 0.0
+                and not is_pwr
+                and not s_is_pwr
+                and (net_name in CLK_NETS or s_name in CLK_NETS)
+            )
+            eff_clk = max(clr, half_w + clk_clr + s.w * 0.5) if use_clk_clr else clr
+            min_x = max(0, int(math.floor((min(s.x1, s.x2) - eff_clk) / GRID)))
+            max_x = min(NX - 1, int(math.ceil((max(s.x1, s.x2) + eff_clk) / GRID)))
+            min_y = max(0, int(math.floor((min(s.y1, s.y2) - eff_clk) / GRID)))
+            max_y = min(NY - 1, int(math.ceil((max(s.y1, s.y2) + eff_clk) / GRID)))
+            s_pads = self.pad_pos_by_net.get(s.net, []) if use_clk_clr else ()
             for gy in range(min_y, max_y + 1):
                 y = gy * GRID
                 for gx in range(min_x, max_x + 1):
-                    if dist_pt_to_seg(gx * GRID, y, s.x1, s.y1, s.x2, s.y2) < clr:
+                    wx = gx * GRID
+                    d = dist_pt_to_seg(wx, y, s.x1, s.y1, s.x2, s.y2)
+                    if d < clr:
                         blocked[li][gy][gx] = 1
+                    elif use_clk_clr and d < eff_clk:
+                        near_pad = any(math.hypot(wx - px, y - py) < 2.2 for px, py in my_pads) or \
+                                   any(math.hypot(wx - px, y - py) < 2.2 for px, py in s_pads)
+                        if not near_pad:
+                            blocked[li][gy][gx] = 1
 
         for v in self.vias:
             if v.net == net:
@@ -647,8 +683,14 @@ class Router:
                    net: int, width: float, bcu_mult: float = 2.8,
                    is_pwr: bool = False,
                    reserved_boxes: list[tuple[float, float, float, float, int]] | None = None,
-                   s_tht: bool = False, t_tht: bool = False):
-        blocked = self.build_blocked(net, width, is_pwr=is_pwr, reserved_boxes=reserved_boxes)
+                   s_tht: bool = False, t_tht: bool = False,
+                   via_cost: float = 12.0,
+                   clk_clr: float = CLK_CLEARANCE,
+                   enforce_5v_clr: bool = True):
+        blocked = self.build_blocked(
+            net, width, is_pwr=is_pwr, reserved_boxes=reserved_boxes,
+            clk_clr=clk_clr, enforce_5v_clr=enforce_5v_clr,
+        )
         s_grid = self.to_grid(sx, sy)
         t_grid = self.to_grid(tx, ty)
         starts = [(s_grid[0], s_grid[1], 0), (s_grid[0], s_grid[1], 1)] if s_tht else [(s_grid[0], s_grid[1], sl)]
@@ -696,7 +738,7 @@ class Router:
                         heapq.heappush(pq, (ng + h(nx, ny), ng, nx, ny, cl))
             nl = 1 - cl
             if not blocked[nl][cy][cx] and via_ok(cx, cy):
-                ng = g + 12.0
+                ng = g + via_cost
                 st = (cx, cy, nl)
                 if ng < dist.get(st, 1e18):
                     dist[st] = ng
@@ -771,7 +813,7 @@ class Router:
         prev: dict[tuple[int, int], tuple[int, int]] = {}
         while pq:
             d, cx, cy = heapq.heappop(pq)
-            if d > 44:
+            if d > 64:
                 break
             wx, wy = cx * GRID, cy * GRID
             if (cx, cy) != sg and self.can_place_via(wx, wy, net):
@@ -803,7 +845,8 @@ def main() -> None:
     fp_blocks = [load_footprint_sexp(comps[ref], pin_to_net) for ref in sorted(comps)]
     all_pads = [p for c in comps.values() for p in c.pads]
 
-    router = Router(all_pads)
+    code_to_name = {code: name for code, name in net_list}
+    router = Router(all_pads, code_to_name)
     gnd_code = net_codes[GND_NET]
 
     net_pads: dict[str, list[PadInfo]] = {}
@@ -831,24 +874,50 @@ def main() -> None:
         "V_SEL", "3V3_TGT", "1V8_TGT", "LED_A", "TXS_OE",
         "TGT_CLK_DRV", "TGT_D0_DRV", "TGT_D1_DRV", "TGT_D2_DRV", "TGT_D3_DRV",
         "UART_TX_EXT", "UART_RX_EXT",
-        "V_TGT", "V_SYS", "3V3", "VBAT", "5V",
-        "TGT_CS#", "TGT_CLK", "TGT_D0", "TGT_D1", "TGT_D2", "TGT_D3",
-        "SPI_CLK", "SPI_CS", "SPI_D0", "SPI_D1", "SPI_D2", "SPI_D3",
+        # Core power rails first (prevents J2.8<->J3.8 and D1.5 deadlocks)
+        "V_TGT", "V_SYS", "3V3",
+        # High-speed clocks first among signals (3W spacing), then F.Cu-preferred SPI bus
+        "SPI_CLK", "TGT_CLK",
+        "SPI_CS", "SPI_D0", "SPI_D1", "SPI_D2", "SPI_D3",
+        "TGT_D0", "TGT_CS#", "TGT_D1", "TGT_D2", "TGT_D3",
+        # Battery & low-speed peripherals / ADC telemetry
+        "VBAT", "VBAT_ADC",
         "OLED_SCL", "OLED_SDA", "BUZZ_EN", "UART_TX", "UART_RX",
-        "TGT_VCC_EN", "RW_SENSE", "VTGT_ADC", "VBAT_ADC",
+        "TGT_VCC_EN", "RW_SENSE", "VTGT_ADC",
     ]
     for nname, plist in sorted(net_pads.items()):
         if len(plist) >= 2 and nname not in route_order:
             route_order.append(nname)
 
     routed_nets: set[str] = set()
+    stitched_gnd: set[tuple[str, str]] = set()
+    # Explicit 0.45 mm 5V F.Cu trunk routed down open center channel (clear of J1L SPI pins)
+    if "5V" in net_codes and ("D3", "2") in escapes:
+        nc5 = net_codes["5V"]
+        d3x, d3y, _ = escapes[("D3", "2")]
+        router.add_seg(8.00, 28.32, 8.00, 31.00, FIVE_V_W, "F.Cu", nc5)
+        router.add_seg(8.00, 31.00, 25.50, 31.00, FIVE_V_W, "F.Cu", nc5)
+        router.add_seg(25.50, 31.00, 25.50, d3y, FIVE_V_W, "F.Cu", nc5)
+        router.add_seg(25.50, d3y, d3x, d3y, FIVE_V_W, "F.Cu", nc5)
+        routed_nets.add("5V")
+        print(f"Routed {'5V':<14} ( 2 pads, {FIVE_V_W:.2f} mm, explicit F.Cu trunk)")
+
+    # Pre-stitch C10.2 GND via before routing signals around C10
+    for gp in all_pads:
+        if gp.ref == "C10" and gp.num == "2" and gp.net_code == gnd_code:
+            router.place_gnd_via_near(gp.x, gp.y, gnd_code, [(-1, 0), (0, 1), (0, -1), (1, 0)])
+            stitched_gnd.add(("C10", "2"))
+
     for nname in route_order:
+        if nname in routed_nets:
+            continue
         plist = net_pads.get(nname, [])
         if len(plist) < 2:
             continue
         ncode = net_codes[nname]
         is_pwr = nname in POWER_NETS
-        w = PWR_W if is_pwr else SIG_W
+        is_hs = nname in HS_SPI_NETS
+        w = FIVE_V_W if nname == "5V" else (PWR_W if is_pwr else SIG_W)
         pts = [(*escapes[(p.ref, p.num)], p) for p in plist]
 
         reserved = list(body_boxes)
@@ -869,15 +938,25 @@ def main() -> None:
             )
             path = None
             eff_w = w
-            for try_w, try_bcu, try_pwr, try_res in (
-                (w, 2.8, is_pwr, reserved),
-                (w, 1.3, is_pwr, body_boxes),
-                (FINE_W if not is_pwr else 0.32, 0.9, is_pwr, body_boxes),
-                (FINE_W if not is_pwr else 0.24, 0.8, is_pwr, None),
-            ):
+            if is_hs:
+                attempts = (
+                    (w, 5.0, 18.0, is_pwr, reserved, CLK_CLEARANCE, True),
+                    (w, 2.8, 14.0, is_pwr, body_boxes, CLK_CLEARANCE, True),
+                    (w, 2.0, 14.0, is_pwr, body_boxes, 0.45, True),
+                    (FINE_W, 1.2, 12.0, is_pwr, None, 0.0, True),
+                )
+            else:
+                attempts = (
+                    (w, 2.8, 12.0, is_pwr, reserved, CLK_CLEARANCE, True),
+                    (w, 1.3, 12.0, is_pwr, body_boxes, CLK_CLEARANCE, True),
+                    (FINE_W if not is_pwr else (0.36 if nname == "5V" else 0.32), 0.9, 12.0, is_pwr, body_boxes, 0.45, True),
+                    (FINE_W if not is_pwr else 0.24, 0.8, 12.0, is_pwr, None, 0.0, False),
+                )
+            for try_w, try_bcu, try_via, try_pwr, try_res, try_clk, try_5v in attempts:
                 p_try = router.route_pair(
                     a[0], a[1], a[2], b[0], b[1], b[2], ncode, try_w, try_bcu, try_pwr, try_res,
                     s_tht=a[3].is_tht, t_tht=b[3].is_tht,
+                    via_cost=try_via, clk_clr=try_clk, enforce_5v_clr=try_5v,
                 )
                 if p_try is not None:
                     path = p_try
@@ -896,6 +975,8 @@ def main() -> None:
 
     gnd_smd_pads = [p for p in all_pads if p.net_code == gnd_code and not p.is_tht]
     for p in sorted(gnd_smd_pads, key=lambda x: (x.ref, x.num)):
+        if (p.ref, p.num) in stitched_gnd:
+            continue
         if p.ref in ("U1", "U2"):
             dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)]
         elif p.ref == "U3":
