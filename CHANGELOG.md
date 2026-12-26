@@ -6,6 +6,15 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.0-rc.3] - 2026-12-26
+
+Pre-release shipping the **SI / IPC-2221/2152 routing polish** for the ESP32-S3
+Super Mini Carrier v2.1 JLCPCB manufacturing package (`fab/`): isolated
+`0.45 mm` `F.Cu` `5V` trunk, `3W` clock spacing, `F.Cu`-preferred SPI bus, and
+rotated/pre-stitched `C10`. Verified by an independent PCB SI & EMC Layout
+Reviewer and Final Gate Reviewer (**safe to fabricate bare PCB**, 1–20 MHz QSPI;
+physical silicon bench testing still pending).
+
 ### Changed
 - **ESP32-S3 Super Mini Carrier v2.1 SI / IPC routing polish (`hardware/esp32-s3-supermini-carrier/`).**
   Replaced the `J1L`-hugging `5V` trace with an explicit `0.45 mm` `F.Cu` trunk

@@ -286,7 +286,7 @@ void show_menu() {
 
   Serial.println();
   Serial.println("========================================");
-  Serial.println("  ESP32 SPI Flash Dumper v4.0.0-rc.2 — Config");
+  Serial.println("  ESP32 SPI Flash Dumper v4.0.0-rc.3 — Config");
   Serial.println("========================================");
 #ifdef BOARD_S3_SUPERMINI
   {
@@ -973,7 +973,7 @@ void setup() {
   delay(500);
 
   Serial.println("\n========================================");
-  Serial.println("  ESP32 SPI Flash Dumper v4.0.0-rc.2");
+  Serial.println("  ESP32 SPI Flash Dumper v4.0.0-rc.3");
   Serial.println("  Auto-detect + WiFi TCP");
   Serial.println("========================================");
 
