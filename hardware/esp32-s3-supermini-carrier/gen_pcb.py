@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Generate a routed 2-layer KiCad 10 PCB for the ESP32-S3 Super Mini Carrier (v2.0).
+"""Generate a routed 2-layer KiCad 10 PCB for the ESP32-S3 Super Mini Carrier (v2.1).
+
+Upgrades over v2.0:
+- Battery power: JST-PH 2P (J7) -> SW3 main power switch -> BAT_LINK (J6) -> dual B5819W OR (D3/D4) -> V_SYS
+- Battery telemetry: 100k/100k + 100nF divider (R18/R19/C10) -> GPIO7
+- Optional SSD1306 I2C1 OLED header (J4: GND, 3V3, SCL, SDA)
+- Passive piezo buzzer (BZ1 PKMCS0909E + Q3 BSS138 + R16/R17/R22) -> GPIO3
+- Target UART console header (J5: TX, RX, GND + R20/R21 + USBLC6-2SC6 D6) -> GPIO43/44
 
 Workflow:
     python3 hardware/esp32-s3-supermini-carrier/gen_schematic.py
     HOME=/tmp kicad-cli sch export netlist --format kicadsexpr \\
-        -o /tmp/s3-carrier.net hardware/esp32-s3-supermini-carrier/esp32-s3-supermini-carrier.kicad_sch
-    python3 hardware/esp32-s3-supermini-carrier/gen_pcb.py /tmp/s3-carrier.net
+        -o /tmp/s3-v21.net hardware/esp32-s3-supermini-carrier/esp32-s3-supermini-carrier.kicad_sch
+    python3 hardware/esp32-s3-supermini-carrier/gen_pcb.py /tmp/s3-v21.net
     HOME=/tmp kicad-cli pcb upgrade hardware/esp32-s3-supermini-carrier/esp32-s3-supermini-carrier.kicad_pcb
     HOME=/tmp kicad-cli pcb drc --schematic-parity --refill-zones --save-board \\
-        --severity-error --exit-code-violations --output /tmp/s3-drc.rpt \\
+        --severity-error --exit-code-violations --output /tmp/s3-v21-drc.rpt \\
         hardware/esp32-s3-supermini-carrier/esp32-s3-supermini-carrier.kicad_pcb
 """
 from __future__ import annotations
@@ -21,8 +28,8 @@ import sys
 import uuid
 from dataclasses import dataclass, field
 
-BOARD_W = 74.0
-BOARD_H = 42.0
+BOARD_W = 82.0
+BOARD_H = 48.0
 CORNER_R = 2.0
 EDGE_MARGIN = 0.4
 
@@ -34,14 +41,14 @@ NX = int(round(BOARD_W / GRID)) + 1
 NY = int(round(BOARD_H / GRID)) + 1
 
 SIG_W = 0.22
-FINE_W = 0.18   # For 0.50 mm pitch VSSOP-8 (SN74LVC2T45DCUR) fanout stubs
-PWR_W = 0.38
+FINE_W = 0.18
+PWR_W = 0.36
 VIA_DIA = 0.55
 VIA_DRILL = 0.25
-CLEARANCE = 0.19
-PWR_CLEARANCE = 0.21
+CLEARANCE = 0.18
+PWR_CLEARANCE = 0.20
 
-POWER_NETS = {"5V", "3V3", "3V3_TGT", "1V8_TGT", "V_SEL", "V_FUSED", "V_TGT"}
+POWER_NETS = {"5V", "VBAT_CELL", "VBAT", "V_SYS", "3V3", "3V3_TGT", "1V8_TGT", "V_SEL", "V_FUSED", "V_TGT"}
 GND_NET = "GND"
 
 FP_ROOT = pathlib.Path("/usr/share/kicad/footprints")
@@ -52,70 +59,93 @@ OUT_PCB = HERE / "esp32-s3-supermini-carrier.kicad_pcb"
 PLACEMENT: dict[str, tuple[float, float, float, float, float]] = {
     # 4x M2.5 corner mounting holes
     "H1": (3.5, 3.5, 0.0, 0.0, 0.0),
-    "H2": (70.5, 3.5, 0.0, 0.0, 0.0),
-    "H3": (3.5, 38.5, 0.0, 0.0, 0.0),
-    "H4": (70.5, 38.5, 0.0, 0.0, 0.0),
+    "H2": (78.5, 3.5, 0.0, 0.0, 0.0),
+    "H3": (3.5, 44.5, 0.0, 0.0, 0.0),
+    "H4": (78.5, 44.5, 0.0, 0.0, 0.0),
 
     # ESP32-S3 Super Mini edge sockets (exact 15.24 mm row spacing, USB-C bottom, antenna top)
     "J1L": (8.0, 28.32, 180.0, 0.0, -3.2),
     "J1R": (23.24, 28.32, 180.0, 0.0, -3.2),
 
-    # Top power corridor: isolated 5V -> dual AP2112K (3.3V & 1.8V) -> SW1 -> Q2/Q1 -> F1
-    "C1": (28.5, 7.2, 270.0, 2.5, 0.0),
-    "U1": (32.5, 6.0, 0.0, 0.0, -2.4),
-    "C2": (36.5, 6.0, 270.0, -2.4, 0.0),
-    "U2": (32.5, 11.2, 0.0, 0.0, -2.4),
-    "C3": (36.5, 11.2, 270.0, -2.4, 0.0),
-    "SW1": (45.8, 6.6, 180.0, 2.0, 3.2),
-    "R2": (41.0, 11.8, 0.0, 0.0, 1.7),
-    "R3": (45.2, 11.8, 0.0, 0.0, 1.7),
-    "Q2": (49.4, 11.8, 0.0, 0.0, 2.4),
-    "R1": (51.5, 6.6, 90.0, -2.0, 0.0),
-    "Q1": (55.2, 6.6, 0.0, 0.0, -2.3),
-    "F1": (60.6, 6.6, 0.0, 0.0, -2.1),
+    # Battery link (to Super Mini B+/B-), main power switch, and JST-PH 2P battery connector
+    "J6":  (26.5, 35.8, 90.0, 2.2, 1.27),
+    "SW3": (11.5, 42.5, 0.0, 2.0, -3.2),
+    "J7":  (22.8, 42.5, 0.0, 1.0, -2.5),
+
+    # Schottky OR-ing (D3: 5V->V_SYS, D4: VBAT->V_SYS) & VBAT ADC divider
+    "D3":  (29.5, 5.2, 180.0, 0.0, 2.0),
+    "D4":  (29.5, 9.2, 180.0, 0.0, 2.0),
+    "R18": (29.0, 13.5, 0.0, 0.0, -1.5),
+    "R19": (32.8, 13.5, 0.0, 0.0, -1.5),
+    "C10": (29.0, 16.4, 0.0, 0.0, -1.5),
+
+    # Top power corridor: V_SYS -> dual AP2112K (3.3V & 1.8V) -> SW1 -> Q2/Q1 -> F1
+    "C1":  (34.2, 7.2, 270.0, 2.5, 0.0),
+    "U1":  (38.5, 6.0, 0.0, 0.0, -2.4),
+    "C2":  (42.5, 6.0, 270.0, -2.4, 0.0),
+    "U2":  (38.5, 10.6, 0.0, 0.0, -2.4),
+    "C3":  (42.5, 10.6, 270.0, -2.4, 0.0),
+    "SW1": (51.8, 6.6, 180.0, 6.6, 3.2),
+    "R2":  (46.8, 11.8, 0.0, 0.0, 1.7),
+    "R3":  (51.0, 11.8, 0.0, 0.0, 1.7),
+    "Q2":  (55.2, 11.8, 0.0, 0.0, 2.4),
+    "R1":  (57.5, 6.6, 90.0, -2.0, 0.0),
+    "Q1":  (61.2, 6.6, 0.0, 0.0, -2.3),
+    "F1":  (66.8, 6.6, 0.0, 0.0, -2.1),
 
     # Center translation corridor: SN74LVC2T45 (CLK/CS) + TXS0104E (D0-D3)
-    # Decoupling caps sit above/below the ICs so the left SPI corridor stays wide open.
-    "C7": (30.5, 14.2, 0.0, -2.2, 0.0),
-    "U3": (33.0, 17.0, 0.0, 0.0, -2.2),
-    "R7": (38.0, 14.2, 0.0, 0.0, -1.5),
-    "C5": (36.2, 20.2, 0.0, 0.0, -1.5),
-    "U4": (33.5, 24.5, 180.0, 0.0, 3.6),
-    "C6": (30.5, 29.8, 0.0, 0.0, 1.6),
-    "R6": (36.0, 29.8, 0.0, 0.0, 1.6),
+    "C7": (35.0, 16.8, 0.0, -2.3, 0.0),
+    "U3": (38.5, 19.6, 0.0, 0.0, -2.2),
+    "R7": (43.5, 16.8, 0.0, 0.0, -1.5),
+    "C5": (41.8, 22.8, 0.0, 0.0, -1.5),
+    "U4": (39.0, 27.0, 180.0, 0.0, 3.6),
+    "C6": (36.0, 32.0, 0.0, -2.3, 0.0),
+    "R6": (41.5, 32.0, 0.0, 0.0, -1.5),
 
     # 33R series damping resistors (CLK, D0..D3)
-    "R8":  (42.5, 17.0, 0.0, 0.0, -1.5),
-    "R9":  (42.5, 19.6, 0.0, 0.0, -1.5),
-    "R10": (42.5, 22.2, 0.0, 0.0, -1.5),
-    "R11": (42.5, 24.8, 0.0, 0.0, -1.5),
-    "R12": (42.5, 27.4, 0.0, 0.0, -1.5),
+    "R8":  (48.5, 19.2, 0.0, 0.0, -1.5),
+    "R9":  (48.5, 21.8, 0.0, 0.0, -1.5),
+    "R10": (48.5, 24.4, 0.0, 0.0, -1.5),
+    "R11": (48.5, 27.0, 0.0, 0.0, -1.5),
+    "R12": (48.5, 29.6, 0.0, 0.0, -1.5),
 
     # ESD diode arrays (SRV05-4)
-    "D1": (48.5, 19.2, 0.0, 0.0, -2.4),
-    "D2": (48.5, 25.8, 0.0, 0.0, -2.4),
+    "D1": (54.5, 21.2, 0.0, 0.0, -2.4),
+    "D2": (54.5, 27.8, 0.0, 0.0, -2.4),
 
     # Right edge: decoupling + 2x4 clip header + optional 208-mil SOIC-8 DNP pad
-    "C4": (55.0, 13.5, 90.0, -2.6, 0.0),
-    "C9": (55.0, 20.6, 270.0, 2.1, 0.0),
-    "J2": (61.5, 13.0, 0.0, 1.27, -2.5),
-    "J3": (61.0, 28.0, 0.0, 0.0, -3.7),
+    "C4": (61.5, 13.8, 90.0, -2.6, 0.0),
+    "C9": (61.5, 21.0, 270.0, 2.2, 0.0),
+    "J2": (69.0, 13.5, 0.0, 1.27, -2.5),
+    "J3": (68.5, 28.5, 0.0, 0.0, -3.7),
 
-    # Bottom corridor: RO/RW switch + V_TGT LED + 10k/10k ADC voltage divider
-    "R5":   (30.0, 36.0, 0.0, 0.0, -1.6),
-    "SW2":  (37.5, 36.0, 0.0, 2.0, -3.1),
-    "R15":  (48.0, 36.0, 0.0, 0.0, -1.6),
-    "LED1": (52.0, 36.0, 0.0, 0.0, -1.6),
-    "R13":  (56.2, 36.0, 0.0, 0.0, -1.6),
-    "R14":  (60.2, 36.0, 0.0, 0.0, -1.6),
-    "C8":   (64.2, 36.0, 0.0, 0.0, -1.5),
+    # Mid-bottom row: RO/RW switch + V_TGT LED + 10k/10k V_TGT ADC divider
+    "R5":   (35.5, 35.8, 0.0, 0.0, 1.6),
+    "SW2":  (43.0, 36.2, 0.0, 2.0, -3.1),
+    "R15":  (58.5, 35.8, 0.0, 0.0, -1.6),
+    "LED1": (62.5, 35.8, 0.0, 0.0, -1.6),
+    "R13":  (66.5, 35.8, 0.0, 0.0, -1.6),
+    "R14":  (70.5, 35.8, 0.0, 0.0, -1.6),
+    "C8":   (74.5, 35.8, 0.0, 0.0, -1.5),
+
+    # Bottom row: OLED header (J4), piezo buzzer (BZ1/Q3/R16/R17/R22), Target UART (R20/R21/D6/J5)
+    "J4":  (30.0, 43.2, 90.0, 2.3, 3.81),
+    "R17": (42.0, 41.8, 0.0, 0.0, 1.4),
+    "R16": (42.0, 44.6, 0.0, 0.0, 1.5),
+    "Q3":  (46.8, 43.0, 0.0, 0.0, -2.3),
+    "BZ1": (56.0, 42.6, 0.0, 0.0, 0.0),
+    "R22": (63.6, 40.2, 0.0, 0.0, -1.5),
+    "R20": (63.6, 43.0, 0.0, 0.0, -1.5),
+    "R21": (63.6, 45.6, 0.0, 0.0, -1.5),
+    "D6":  (68.2, 43.2, 0.0, 0.0, -2.4),
+    "J5":  (73.2, 40.5, 0.0, 2.4, 0.0),
 }
 
 HIDE_REF = {"H1", "H2", "H3", "H4"}
 
 
 def uid(seed: str) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"esp32-s3-supermini-carrier-pcb-v2:{seed}"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"esp32-s3-supermini-carrier-pcb-v21:{seed}"))
 
 
 def parse_sexp(s: str):
@@ -305,7 +335,6 @@ def load_footprint_sexp(comp: CompInfo, pin_to_net: dict[tuple[str, str], tuple[
         ])
     out.append(["path", f"/{comp.tstamp}"])
 
-    # Mark DNP/mechanical footprints so CPL export excludes them cleanly
     attrs = []
     if comp.ref in HIDE_REF:
         attrs = ["exclude_from_pos_files", "exclude_from_bom"]
@@ -341,7 +370,11 @@ def load_footprint_sexp(comp: CompInfo, pin_to_net: dict[tuple[str, str], tuple[
             net_info = pin_to_net.get((comp.ref, pad_num)) if pad_num != "" else None
             net_code, net_name = net_info if net_info else (0, "")
 
-            new_pad = [x for x in item if not (isinstance(x, list) and x and x[0] in ("uuid", "net"))]
+            new_pad = [x for x in item if not (isinstance(x, list) and x and x[0] in ("uuid", "net", "at"))]
+            pad_at = ["at", f"{lx:.4f}", f"{ly:.4f}"]
+            if int(round(total_rot)) % 360 != 0:
+                pad_at.append(f"{total_rot:.0f}")
+            new_pad.insert(4, pad_at)
             if net_code:
                 new_pad.append(["net", str(net_code), net_name])
             new_pad.append(["uuid", uid(f"pad:{comp.ref}:{pad_num}:{lx:.3f}:{ly:.3f}")])
@@ -392,7 +425,6 @@ class Router:
     def inside_board(self, x: float, y: float, margin: float) -> bool:
         if x < margin or x > BOARD_W - margin or y < margin or y > BOARD_H - margin:
             return False
-        # Exclude antenna keep-out zone
         if ANT_KO[0] - margin < x < ANT_KO[2] + margin and ANT_KO[1] <= y < ANT_KO[3] + margin:
             return False
         r = CORNER_R
@@ -544,7 +576,6 @@ class Router:
         if p.ref == "U3":  # VSSOP-8 (0.50 mm pitch)
             pnum = int(p.num)
             dir_x = -1.0 if pnum <= 4 else 1.0
-            # Outer power pins (1, 8) neck down to 0.25 mm straight UP; DIR (5) exits straight DOWN
             if pnum in (1, 8):
                 ex, ey = p.x + dir_x * 0.75, p.y - 1.0
                 egx, egy = round(ex / GRID) * GRID, round(ey / GRID) * GRID
@@ -568,8 +599,7 @@ class Router:
             dir_x = 1.0 if pnum <= 7 else -1.0
             depth = {1: 1.15, 2: 1.65, 3: 2.15, 4: 2.65, 5: 2.15, 7: 1.15,
                      14: 1.15, 13: 1.65, 12: 2.15, 11: 2.65, 10: 2.15, 8: 1.15}.get(pnum, 1.5)
-            ex = p.x + dir_x * depth
-            egx = round(ex / GRID) * GRID
+            egx = round((p.x + dir_x * depth) / GRID) * GRID
             egy = round(p.y / GRID) * GRID
             self.add_seg(p.x, p.y, egx, p.y, w, "F.Cu", p.net_code)
             self.add_seg(egx, p.y, egx, egy, w, "F.Cu", p.net_code)
@@ -581,19 +611,17 @@ class Router:
             self.add_seg(p.x, p.y, egx, p.y, w, "F.Cu", p.net_code)
             self.add_seg(egx, p.y, egx, egy, w, "F.Cu", p.net_code)
             return egx, egy, 0
-        if p.ref in ("Q1", "Q2"):
+        if p.ref in ("Q1", "Q2", "Q3"):
             dir_x = -1.0 if int(p.num) in (1, 2) else 1.0
             egx = round((p.x + dir_x * 1.0) / GRID) * GRID
             egy = round(p.y / GRID) * GRID
             self.add_seg(p.x, p.y, egx, p.y, w, "F.Cu", p.net_code)
             self.add_seg(egx, p.y, egx, egy, w, "F.Cu", p.net_code)
             return egx, egy, 0
-        if p.ref in ("D1", "D2"):
+        if p.ref in ("D1", "D2", "D6"):
             dir_x = -1.0 if int(p.num) <= 3 else 1.0
-            # Stagger pin 5 (VP = V_TGT) further right at 0.22 mm so pins 4/6 never box it in
             if int(p.num) == 5:
-                ex = p.x + 2.0
-                egx = round(ex / GRID) * GRID
+                egx = round((p.x + 2.0) / GRID) * GRID
                 egy = round(p.y / GRID) * GRID
                 self.add_seg(p.x, p.y, egx, p.y, 0.22, "F.Cu", p.net_code)
                 self.add_seg(egx, p.y, egx, egy, 0.22, "F.Cu", p.net_code)
@@ -719,7 +747,6 @@ class Router:
                     self.add_seg(x, y, vx, vy, 0.22, "F.Cu", net)
                     self.add_via(vx, vy, net)
                     return
-        # Fallback: 2-segment L-path to open via
         for dx, dy in preferred_dirs:
             norm = math.hypot(dx, dy) or 1.0
             for d1 in (1.0, 1.5, 2.2):
@@ -736,7 +763,6 @@ class Router:
                             self.add_seg(mx, my, vx, vy, 0.20, "F.Cu", net)
                             self.add_via(vx, vy, net)
                             return
-        # Last resort: A* directly to nearest open via cell
         blocked = self.build_blocked(net, 0.20, is_pwr=False)
         sg = self.to_grid(x, y)
         blocked[0][sg[1]][sg[0]] = 0
@@ -745,7 +771,7 @@ class Router:
         prev: dict[tuple[int, int], tuple[int, int]] = {}
         while pq:
             d, cx, cy = heapq.heappop(pq)
-            if d > 36:
+            if d > 44:
                 break
             wx, wy = cx * GRID, cy * GRID
             if (cx, cy) != sg and self.can_place_via(wx, wy, net):
@@ -785,7 +811,6 @@ def main() -> None:
         if p.net_code and p.net_name != GND_NET and not p.net_name.startswith("unconnected-"):
             net_pads.setdefault(p.net_name, []).append(p)
 
-    # Escape every multi-pin non-GND pad
     escapes: dict[tuple[str, str], tuple[float, float, int]] = {}
     for nname, plist in sorted(net_pads.items()):
         if len(plist) < 2:
@@ -793,25 +818,24 @@ def main() -> None:
         for p in plist:
             escapes[(p.ref, p.num)] = router.fanout_pad(p, nname)
 
-    # Keepout boxes on F.Cu inside multi-pin IC bodies
     body_boxes: list[tuple[float, float, float, float, int]] = []
     for iref, hw, hh in (("U1", 1.5, 1.4), ("U2", 1.5, 1.4), ("U3", 1.5, 1.1), ("U4", 2.3, 2.3)):
         cx, cy = comps[iref].x, comps[iref].y
         body_boxes.append((cx - hw, cy - hh, cx + hw, cy + hh, 0))
-    # Prevent routing across the narrow gap between pads of R1, C1, and C4
-    for rref in ("R1", "C1", "C4"):
+    for rref in ("R1", "C1", "C4", "C9"):
         rcx, rcy = comps[rref].x, comps[rref].y
         body_boxes.append((rcx - 0.6, rcy - 0.5, rcx + 0.6, rcy + 0.5, 0))
 
-    # Routing order: short local nets first, then signal buses, then wide power rails
     route_order = [
-        "V_FUSED", "FET_G", "Q2_G", "V_SEL", "3V3_TGT", "1V8_TGT", "LED_A", "TXS_OE",
+        "VBAT_CELL", "V_FUSED", "FET_G", "Q2_G", "Q3_G", "BZ_N",
+        "V_SEL", "3V3_TGT", "1V8_TGT", "LED_A", "TXS_OE",
         "TGT_CLK_DRV", "TGT_D0_DRV", "TGT_D1_DRV", "TGT_D2_DRV", "TGT_D3_DRV",
-        "V_TGT",
+        "UART_TX_EXT", "UART_RX_EXT",
+        "V_TGT", "V_SYS", "3V3", "VBAT", "5V",
         "TGT_CS#", "TGT_CLK", "TGT_D0", "TGT_D1", "TGT_D2", "TGT_D3",
         "SPI_CLK", "SPI_CS", "SPI_D0", "SPI_D1", "SPI_D2", "SPI_D3",
-        "TGT_VCC_EN", "RW_SENSE", "VTGT_ADC",
-        "5V", "3V3",
+        "OLED_SCL", "OLED_SDA", "BUZZ_EN", "UART_TX", "UART_RX",
+        "TGT_VCC_EN", "RW_SENSE", "VTGT_ADC", "VBAT_ADC",
     ]
     for nname, plist in sorted(net_pads.items()):
         if len(plist) >= 2 and nname not in route_order:
@@ -832,7 +856,7 @@ def main() -> None:
             if on == nname or on in routed_nets or len(opl) < 2:
                 continue
             for op in opl:
-                if op.ref in ("U3", "U4", "D1", "D2", "J3"):
+                if op.ref in ("U3", "U4", "D1", "D2", "D6", "J3"):
                     ex, ey, _ = escapes[(op.ref, op.num)]
                     reserved.append((ex - 0.35, ey - 0.25, ex + 0.35, ey + 0.25, op.net_code))
 
@@ -848,8 +872,8 @@ def main() -> None:
             for try_w, try_bcu, try_pwr, try_res in (
                 (w, 2.8, is_pwr, reserved),
                 (w, 1.3, is_pwr, body_boxes),
-                (FINE_W if not is_pwr else 0.35, 0.9, is_pwr, body_boxes),
-                (FINE_W if not is_pwr else 0.25, 0.8, is_pwr, None),
+                (FINE_W if not is_pwr else 0.32, 0.9, is_pwr, body_boxes),
+                (FINE_W if not is_pwr else 0.24, 0.8, is_pwr, None),
             ):
                 p_try = router.route_pair(
                     a[0], a[1], a[2], b[0], b[1], b[2], ncode, try_w, try_bcu, try_pwr, try_res,
@@ -870,7 +894,6 @@ def main() -> None:
         routed_nets.add(nname)
         print(f"Routed {nname:<14} ({len(plist):>2} pads, {w:.2f} mm)")
 
-    # Stitch every SMD GND pad directly to the solid B.Cu GND plane
     gnd_smd_pads = [p for p in all_pads if p.net_code == gnd_code and not p.is_tht]
     for p in sorted(gnd_smd_pads, key=lambda x: (x.ref, x.num)):
         if p.ref in ("U1", "U2"):
@@ -879,14 +902,13 @@ def main() -> None:
             dirs = [(0, 1), (-1, 0.5), (-1, 0), (1, 0.5)]
         elif p.ref == "U4":
             dirs = [(0, -1), (1, -0.5), (1, 0), (-1, -0.5)]
-        elif p.ref in ("D1", "D2"):
+        elif p.ref in ("D1", "D2", "D6"):
             dirs = [(-1, 0), (1, 0), (0, 1), (0, -1)]
         else:
             dirs = [(0, 1), (1, 0), (-1, 0), (0, -1)]
         router.place_gnd_via_near(p.x, p.y, gnd_code, dirs)
     print(f"Stitched {len(gnd_smd_pads)} SMD GND pads to B.Cu GND pour")
 
-    # Rounded rectangle Edge.Cuts outline
     r, w, h = CORNER_R, BOARD_W, BOARD_H
     k = r * (1.0 - math.sqrt(0.5))
     edge_items = [
@@ -914,7 +936,6 @@ def main() -> None:
                 f'(stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "{uid(f"edge:{idx}")}"))'
             )
 
-    # Silkscreen outline box around Super Mini antenna keep-out + user legends
     silk_graphics = [
         f'\t(gr_rect (start {ANT_KO[0] + 0.45:.2f} {0.8:.2f}) (end {ANT_KO[2] - 0.45:.2f} {ANT_KO[3]:.2f}) '
         f'(stroke (width 0.12) (type dash)) (fill no) (layer "F.SilkS") (uuid "{uid("ant_box")}"))',
@@ -922,12 +943,17 @@ def main() -> None:
     silk_texts = [
         ("ANT KEEP-OUT", 15.62, 4.0, 0.85, 0.15, "F.SilkS", 0),
         ("S3 SUPER MINI", 15.62, 18.0, 0.9, 0.15, "F.SilkS", 0),
-        ("USB-C v", 15.62, 34.0, 0.85, 0.15, "F.SilkS", 0),
-        ("v2.0 | 5V->3V3/1V8", 48.0, 1.8, 0.9, 0.15, "F.SilkS", 0),
-        ("1V8 <-- 3V3", 43.8, 10.35, 0.8, 0.14, "F.SilkS", 0),
-        ("RO    RW", 39.5, 40.0, 0.8, 0.14, "F.SilkS", 0),
-        ("TARGET J2", 62.0, 22.8, 0.8, 0.14, "F.SilkS", 0),
-        ("S3 Super Mini Carrier v2.0", 40.0, 30.8, 1.0, 0.15, "B.SilkS", 0),
+        ("USB-C v", 15.62, 31.8, 0.85, 0.14, "F.SilkS", 0),
+        ("ON   OFF", 13.5, 46.2, 0.8, 0.14, "F.SilkS", 0),
+        ("BAT+-", 23.8, 46.2, 0.8, 0.14, "F.SilkS", 0),
+        ("B+ -", 27.8, 38.2, 0.8, 0.14, "F.SilkS", 0),
+        ("OLED G3CD", 33.8, 46.2, 0.8, 0.14, "F.SilkS", 0),
+        ("UART", 73.2, 37.9, 0.8, 0.14, "F.SilkS", 0),
+        ("v2.1 | BAT+USB", 54.0, 1.8, 0.9, 0.15, "F.SilkS", 0),
+        ("1V8 <-- 3V3", 51.8, 3.3, 0.8, 0.14, "F.SilkS", 0),
+        ("RO    RW", 45.0, 39.4, 0.8, 0.14, "F.SilkS", 0),
+        ("TARGET J2", 69.5, 23.2, 0.8, 0.14, "F.SilkS", 0),
+        ("S3 Super Mini Carrier v2.1 | Pocket Lab Bench", 42.0, 30.5, 0.95, 0.15, "B.SilkS", 0),
     ]
     silk_lines = list(silk_graphics)
     for i, (txt, tx, ty, sz, th, lyr, rot) in enumerate(silk_texts):
@@ -953,7 +979,6 @@ def main() -> None:
         for i, v in enumerate(router.vias)
     ]
 
-    # Solid B.Cu GND pour zone + explicit antenna copper keep-out rule area
     m = EDGE_MARGIN
     zone_pts = f"(xy {m:.2f} {m:.2f}) (xy {w - m:.2f} {m:.2f}) (xy {w - m:.2f} {h - m:.2f}) (xy {m:.2f} {h - m:.2f})"
     zone_block = (

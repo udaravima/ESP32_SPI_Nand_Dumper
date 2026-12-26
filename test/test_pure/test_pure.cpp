@@ -138,6 +138,30 @@ void test_hat_rail_name_labels(void) {
   TEST_ASSERT_EQUAL_STRING("FAULT", hat_rail_name(HAT_RAIL_FAULT));
 }
 
+void test_hat_vbat_helpers(void) {
+  TEST_ASSERT_EQUAL_UINT32(0u,    hat_vbat_from_adc_mv(0u));
+  TEST_ASSERT_EQUAL_UINT32(3700u, hat_vbat_from_adc_mv(1850u));
+  TEST_ASSERT_EQUAL_UINT32(4200u, hat_vbat_from_adc_mv(2100u));
+
+  TEST_ASSERT_FALSE(hat_vbat_present(0u));
+  TEST_ASSERT_FALSE(hat_vbat_present(2499u));
+  TEST_ASSERT_TRUE(hat_vbat_present(2500u));
+  TEST_ASSERT_TRUE(hat_vbat_present(4200u));
+  TEST_ASSERT_TRUE(hat_vbat_present(4500u));
+  TEST_ASSERT_FALSE(hat_vbat_present(4501u));
+
+  TEST_ASSERT_EQUAL_UINT8(0u,   hat_vbat_percent(0u));
+  TEST_ASSERT_EQUAL_UINT8(0u,   hat_vbat_percent(2400u));
+  TEST_ASSERT_EQUAL_UINT8(0u,   hat_vbat_percent(3300u));
+  TEST_ASSERT_EQUAL_UINT8(25u,  hat_vbat_percent(3500u));
+  TEST_ASSERT_EQUAL_UINT8(50u,  hat_vbat_percent(3700u));
+  TEST_ASSERT_EQUAL_UINT8(50u,  hat_vbat_percent(3701u));
+  TEST_ASSERT_EQUAL_UINT8(75u,  hat_vbat_percent(3940u));
+  TEST_ASSERT_EQUAL_UINT8(99u,  hat_vbat_percent(4179u));
+  TEST_ASSERT_EQUAL_UINT8(100u, hat_vbat_percent(4180u));
+  TEST_ASSERT_EQUAL_UINT8(100u, hat_vbat_percent(4250u));
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_row_addr_block1024_does_not_alias_zero);
@@ -156,5 +180,6 @@ int main(int, char **) {
   RUN_TEST(test_hat_vtgt_from_adc_mv_doubles_divider);
   RUN_TEST(test_hat_classify_rail_boundaries);
   RUN_TEST(test_hat_rail_name_labels);
+  RUN_TEST(test_hat_vbat_helpers);
   return UNITY_END();
 }

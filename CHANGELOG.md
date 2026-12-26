@@ -7,6 +7,23 @@ follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **ESP32-S3 Super Mini Carrier v2.1 — "Pocket Lab Bench" (`hardware/esp32-s3-supermini-carrier/`).**
+  Expanded to `82 × 48 mm` with `JST-PH` 2P battery connector (`J7`), SPDT shelf
+  power switch (`SW3`, 0 µA OFF drain), `B+`/`B-` jumper link (`J6`, placed clear
+  of the USB-C plug lane), dual `B5819W` Schottky OR-ing (`D3`/`D4`), `100 kΩ`
+  `VBAT` ADC divider (`GPIO7`), optional `SSD1306` `I2C1` OLED header (`J4`,
+  `GPIO1`/`2`), passive piezo buzzer (`BZ1` + `Q3` + `R22` discharge, `GPIO3`),
+  and ESD-protected `3.3 V` Target UART console bridge (`J5` + `USBLC6-2SC6`,
+  `GPIO43`/`44`). Fixed absolute pad rotation on rotated SMD parts in
+  `gen_pcb.py`. Re-verified ERC/DRC (0 errors, 0 non-library warnings,
+  56/56 BOM ↔ CPL parity).
+- **`esp32-s3-supermini` v2.1 firmware features (`src/hat_oled*`, `src/hat_ctrl*`, `src/main.cpp`).**
+  Zero-dependency `SSD1306` driver on `Wire1` (`I2C1`, isolated from `Wire`
+  `24xx` EEPROMs, fail-fast on I2C disconnect), `VBAT` percentage helpers +
+  boundary tests, buzzer chimes & `[Q]` mute, debounced onboard `GPIO0` `BOOT`
+  button runtime `700 ms` power-cycle (with safe OFF & fault chime on rail
+  faults), and `[U]` Target UART console bridge (`115200` baud, bounded RX pump,
+  `Ctrl+]` exit restoring LED/OLED).
 - **ESP32-S3 Super Mini Carrier v2.0 (`hardware/esp32-s3-supermini-carrier/`).**
   74 × 42 mm KiCad 10 2-layer carrier board mounting the `ESP32-S3 FH4R2`
   Super Mini directly on 2×9 castellated edges (15.24 mm row spacing, zero
