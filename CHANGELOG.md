@@ -6,6 +6,17 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- **ESP32-S3 Super Mini Carrier v2.1 SI / IPC routing polish (`hardware/esp32-s3-supermini-carrier/`).**
+  Replaced the `J1L`-hugging `5V` trace with an explicit `0.45 mm` `F.Cu` trunk
+  (`0` vias, `≥ 1.185 mm` from `J1R` and `≥ 1.465 mm` from `J1L.2–9`, `0.0 mm`
+  parallel run `< 0.60 mm` with SPI), added `3W` (`0.66 mm`) clock spacing
+  (eliminating the `12.5 mm` `TGT_CLK` ↔ `TGT_D1` parallel run), strongly
+  preferred `F.Cu` for the SPI bus (`SPI_D0` `B.Cu` length `42.2 → 16.2 mm`,
+  `TGT_D0` `15.0 → 4.0 mm`, total vias `138 → 135`), rotated `C10` `180°` and
+  pre-stitched its GND via. Re-verified DRC (`0` errors, `0` non-library
+  warnings, `56/56` BOM ↔ CPL parity) and exported updated `fab/` Gerbers.
+
 ## [4.0.0-rc.2] - 2026-12-26
 
 Pre-release adding the **ESP32-S3 Super Mini Carrier v2.0 & v2.1 ("Pocket Lab Bench")** KiCad 10 hardware + JLCPCB fab package and the matching `esp32-s3-supermini` firmware target (4 MB flash, 2 MB PSRAM, battery OR-ing & telemetry, optional `SSD1306` `I2C1` OLED, piezo buzzer, ESD-protected Target UART bridge, and runtime `GPIO0` power-cycle). Verified across host pytest, WebSerial tests, native Unity simulators, 3-target ESP32 builds, and KiCad ERC/DRC; **physical bench testing on silicon is still pending.**
