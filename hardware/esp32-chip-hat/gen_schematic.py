@@ -260,7 +260,7 @@ def build_schematic() -> str:
 
     # SW1: 3.3 V / 1.8 V rail selector
     place("SW1", "HAT:SW_SPDT", "VOLT_SEL_3V3_1V8",
-          "Button_Switch_THT:SW_Slide_1P2T_CK_OS102011MS2Q",
+          "Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q",
           152.40, 55.88, {"1": "3V3", "3": "1V8", "2": "V_SEL"}, "C128955")
 
     # Q1: High-side P-FET target power switch + R1/R2 + F1 PTC
@@ -293,7 +293,7 @@ def build_schematic() -> str:
 
     # SW2: Physical RO/RW slide switch
     place("SW2", "HAT:SW_SPDT", "RO_RW_SW",
-          "Button_Switch_THT:SW_Slide_1P2T_CK_OS102011MS2Q",
+          "Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q",
           233.68, 96.52, {"1": "GND", "3": "3V3", "2": "RW_SENSE"}, "C128955")
     place("R5", "HAT:TWO_PIN", "10k", "Resistor_SMD:R_0603_1608Metric", 233.68, 114.30,
           {"1": "RW_SENSE", "2": "GND"}, "C25804")

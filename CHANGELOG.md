@@ -7,6 +7,13 @@ follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **ESP32-S3 Chip Hat KiCad 10 PCB & JLCPCB fab package (`hardware/esp32-chip-hat/`).**
+  Upgraded project/schematic to KiCad 10 (`SW_Slide_SPDT_Straight_CK_OS102011MS2Q`),
+  added reproducible netlist-driven 2-layer router (`gen_pcb.py`) producing a
+  routed `56 × 38 mm` PCB (`esp32-chip-hat.kicad_pcb`, solid `B.Cu` GND pour,
+  `0.40 mm` power / `0.25 mm` signal traces, 17 footprints / 219 segments / 29 vias,
+  0 ERC/DRC errors, 0 unconnected pads, 0 schematic parity issues), and exported
+  JLCPCB Gerbers, Excellon drill, and front CPL (`fab/`).
 - **ESP32-S3 Chip Hat KiCad schematic (`hardware/esp32-chip-hat/`).** ERC-clean
   2-layer carrier design with 3.3 V / 1.8 V selector (`AP2112K-1.8TRG1`),
   high-side P-FET power switch (`AO3401A` on `GPIO15`) + 250 mA PTC fuse, dual
