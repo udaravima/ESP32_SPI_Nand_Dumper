@@ -176,6 +176,10 @@ pio test -e native            # pure C logic (lookup, row-address, header)
 
 The wire header is tested on both sides (C `dump_header_pack` and Python `parse_header`) against a golden byte image, so the two ends can't silently diverge.
 
+## Roadmap
+
+After **`v4.0.0` stable** and Carrier v2.1 silicon bring-up, see the planned next-generation modular hardware & firmware spec in [docs/ROADMAP_V3_OPENLAB_PRO.md](docs/ROADMAP_V3_OPENLAB_PRO.md) (4-layer baseboard, `1.2–3.6 V` programmable rail + `INA226`, voltage-margining recovery, snap-on `eMMC` / `TSOP-48` / Serial / SWD pods, standalone microSD, and backup-first guarded writes).
+
 ## License
 
 MIT
