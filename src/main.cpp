@@ -291,9 +291,19 @@ void show_menu() {
 #ifdef BOARD_S3_SUPERMINI
   {
     uint32_t mv = hat_read_vtgt_mv();
+    uint32_t vb = hat_read_vbat_mv();
     Serial.printf("  Target rail: %u mV (%s) | Interlock: %s  ([V] power-cycle)\n",
                   (unsigned)mv, hat_rail_name(hat_get_rail()),
                   hat_is_rw_enabled() ? "RW" : "RO");
+    if (hat_vbat_present(vb))
+      Serial.printf("  Battery:     %u mV (%u%%) | OLED: %s | [Q] Buzzer: %s | [U] UART bridge\n",
+                    (unsigned)vb, (unsigned)hat_get_vbat_pct(),
+                    hat_oled_present() ? "OK" : "none",
+                    hat_is_muted() ? "MUTE" : "ON");
+    else
+      Serial.printf("  Battery:     USB only | OLED: %s | [Q] Buzzer: %s | [U] UART bridge\n",
+                    hat_oled_present() ? "OK" : "none",
+                    hat_is_muted() ? "MUTE" : "ON");
   }
 #endif
   const uint8_t *id = id_view(cur_family());
@@ -492,9 +502,23 @@ void config_menu() {
       case 'V':
         {
           uint32_t mv = hat_power_cycle(700);
+          hat_rail_t rail = hat_get_rail();
           Serial.printf("  [*] Target power-cycled: V_TGT = %u mV (%s)\n",
-                        (unsigned)mv, hat_rail_name(hat_get_rail()));
+                        (unsigned)mv, hat_rail_name(rail));
+          if (rail == HAT_RAIL_FAULT || rail == HAT_RAIL_OFF) {
+            Serial.println("  [!] Target rail fault! Disabled V_TGT.");
+            hat_beep_fault();
+          } else {
+            hat_beep_detect();
+          }
         }
+        break;
+      case 'Q':
+        hat_set_mute(!hat_is_muted());
+        Serial.printf("  [*] Buzzer: %s\n", hat_is_muted() ? "MUTED" : "ON");
+        break;
+      case 'U':
+        hat_uart_bridge(115200);
         break;
 #endif
       case '6':
@@ -954,7 +978,7 @@ void setup() {
   Serial.println("========================================");
 
   sys_info_report();   // runtime board capabilities (portable across ESP32 variants)
-  hat_init();          // carrier v2.0 rail power-up, voltage check, and RGB LED (no-op on v1/classic)
+  hat_init();          // carrier v2.1 rail power-up, voltage check, and RGB LED (no-op on v1/classic)
 
   // ---- Bring SPI up slow, detect the chip ----
   nand_config_t nand_cfg = NAND_DEFAULT_CONFIG();
@@ -1105,6 +1129,20 @@ void loop() {
     announced = false;
   }
 
+  // Carrier v2.1: onboard BOOT button (GPIO0) short-press power-cycles target.
+  if (hat_btn_poll_pressed()) {
+    uint32_t mv = hat_power_cycle(700);
+    hat_rail_t rail = hat_get_rail();
+    Serial.printf("[*] BOOT button power-cycle: V_TGT = %u mV (%s)\n",
+                  (unsigned)mv, hat_rail_name(rail));
+    if (rail == HAT_RAIL_FAULT || rail == HAT_RAIL_OFF) {
+      Serial.println("[!] Target rail fault! Disabled V_TGT.");
+      hat_beep_fault();
+    } else {
+      hat_beep_detect();
+    }
+  }
+
   delay(5);
 }
 
@@ -1182,6 +1220,7 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
   const char *mode_lbl = (plan->mode == DUMP_RANGE) ? "range "
                        : (plan->mode == DUMP_LIST)  ? "reread " : "full ";
   hat_led_set(0, 20, 24);   // cyan: dump active
+  hat_oled_status("DUMPING...", g_known ? g_active.name : "MANUAL");
   QLOG("[*] Starting %s%s dump (%u pages) via %s...\n",
        mode_lbl, family_name(g_active.family), (unsigned)total_pages, link->name);
 
@@ -1215,6 +1254,9 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
   }
   if (!scratch || !cur_slot) {
     QLOG("[!] Buffer alloc failed!\n");
+    hat_led_set(32, 0, 0);
+    hat_beep_fault();
+    hat_oled_status("DUMP ABORTED", g_known ? g_active.name : "MANUAL");
     if (use_pipe) dump_pipe_esp_finish(&pipe);
     free(scratch); free(batch_buf);
     return;
@@ -1247,6 +1289,9 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
   dump_header_pack(hdr, &geo);
   if (link->write(link->ctx, hdr, sizeof(hdr)) != sizeof(hdr)) {
     QLOG("[!] Client dropped during header; aborting dump.\n");
+    hat_led_set(32, 0, 0);
+    hat_beep_fault();
+    hat_oled_status("DUMP ABORTED", g_known ? g_active.name : "MANUAL");
     if (use_pipe) dump_pipe_esp_finish(&pipe);
     link->close(link->ctx);
     free(scratch); free(batch_buf);
@@ -1389,6 +1434,8 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
 
   if (aborted) {
     hat_led_set(32, 0, 0);
+    hat_beep_fault();
+    hat_oled_status("DUMP ABORTED", g_known ? g_active.name : "MANUAL");
     QLOG("[!] Dump aborted after %u/%u pages (client disconnected).\n",
          (unsigned)pagesDone, (unsigned)total_pages);
     return;
@@ -1396,9 +1443,19 @@ void cmd_dump_plan(bool verify, const dump_plan_t *plan,
 
   unsigned long elapsed = (millis() - startTime) / 1000;
   float totalMB = total_bytes / (1024.0 * 1024.0);
-  if (failedPages > 0 || eccUncorrectable > 0) hat_led_set(32, 0, 0);
-  else if (retryCount > 0 || singleRescued > 0 || eccRefresh > 0) hat_led_set(28, 16, 0);
-  else hat_led_set(0, 24, 0);
+  if (failedPages > 0 || eccUncorrectable > 0) {
+    hat_led_set(32, 0, 0);
+    hat_beep_fault();
+    hat_oled_status("DUMP ERRORS", g_known ? g_active.name : "MANUAL");
+  } else if (retryCount > 0 || singleRescued > 0 || eccRefresh > 0) {
+    hat_led_set(28, 16, 0);
+    hat_beep_done();
+    hat_oled_status("DUMP DONE WARN", g_known ? g_active.name : "MANUAL");
+  } else {
+    hat_led_set(0, 24, 0);
+    hat_beep_done();
+    hat_oled_status("DUMP OK", g_known ? g_active.name : "MANUAL");
+  }
   QLOG("\n[+] Dump complete!\n");
   QLOG("[+] %.1f MB in %lu sec (%.2f MB/s)\n",
        totalMB, elapsed, elapsed > 0 ? totalMB / elapsed : 0);

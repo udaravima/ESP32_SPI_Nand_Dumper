@@ -149,6 +149,33 @@ def build_schematic() -> str:
             ("7", "HOLD_IO3", "passive"),
             ("8", "VCC", "passive"),
         ], 8.89),
+        ("V2:J_1X4", "J", "OLED_I2C", [], [
+            ("1", "GND", "passive"),
+            ("2", "3V3", "passive"),
+            ("3", "SCL", "passive"),
+            ("4", "SDA", "passive"),
+        ], 6.35),
+        ("V2:J_1X3", "J", "UART_HDR", [], [
+            ("1", "TX", "passive"),
+            ("2", "RX", "passive"),
+            ("3", "GND", "passive"),
+        ], 6.35),
+        # Verified against KiCad 10 Diode_SMD:D_SOD-123 (1=K, 2=A)
+        ("V2:DIODE", "D", "B5819W", [
+            ("2", "A", "passive"),
+        ], [
+            ("1", "K", "passive"),
+        ], 3.81),
+        # Verified against KiCad 10 Power_Protection:USBLC6-2SC6 (1/6=IO1, 2=GND, 3/4=IO2, 5=VBUS)
+        ("V2:USBLC6", "D", "USBLC6-2SC6", [
+            ("1", "IO1A", "passive"),
+            ("2", "GND", "passive"),
+            ("3", "IO2A", "passive"),
+        ], [
+            ("6", "IO1B", "passive"),
+            ("5", "VBUS", "passive"),
+            ("4", "IO2B", "passive"),
+        ], 7.62),
         ("V2:AP2112K", "U", "AP2112K", [
             ("1", "VIN", "power_in"),
             ("2", "GND", "power_in"),
@@ -306,6 +333,7 @@ def build_schematic() -> str:
     place("#FLG02", "power:PWR_FLAG", "PWR_FLAG", "", 45.72, 22.86, {"1": "3V3"})
     place("#FLG03", "power:PWR_FLAG", "PWR_FLAG", "", 66.04, 22.86, {"1": "GND"})
     place("#FLG04", "power:PWR_FLAG", "PWR_FLAG", "", 86.36, 22.86, {"1": "V_TGT"})
+    place("#FLG05", "power:PWR_FLAG", "PWR_FLAG", "", 106.68, 22.86, {"1": "V_SYS"})
 
     # ESP32-S3 Super Mini edge sockets (15.24 mm row spacing)
     place("J1L", "V2:J_SM_L", "S3_SM_LEFT",
@@ -317,17 +345,30 @@ def build_schematic() -> str:
     place("J1R", "V2:J_SM_R", "S3_SM_RIGHT",
           "Connector_PinHeader_2.54mm:PinHeader_1x09_P2.54mm_Vertical",
           68.58, 68.58, {
-              "1": "NC", "2": "NC", "3": "NC", "4": "NC", "5": "NC",
-              "6": "VTGT_ADC", "7": "TGT_VCC_EN", "8": "RW_SENSE", "9": "NC",
+              "1": "UART_TX", "2": "UART_RX", "3": "OLED_SDA", "4": "OLED_SCL", "5": "BUZZ_EN",
+              "6": "VTGT_ADC", "7": "TGT_VCC_EN", "8": "RW_SENSE", "9": "VBAT_ADC",
           }, "C124377")
 
-    # Isolated 5V -> Dual AP2112K LDOs (3.3V_TGT and 1.8V_TGT)
-    place("C1", "V2:TWO_PIN", "10uF", "Capacitor_SMD:C_0805_2012Metric", 114.30, 30.48, {"1": "5V", "2": "GND"}, "C15850")
+    # Battery input (JST-PH 2P) -> main slide switch SW3 -> BAT_LINK J6 + B5819W OR-ing -> V_SYS
+    place("J7", "V2:TWO_PIN", "VBAT_JST_PH", "Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical",
+          25.40, 114.30, {"1": "VBAT_CELL", "2": "GND"}, "C131337")
+    place("SW3", "V2:SW_SPDT", "BAT_PWR_SW", "Button_Switch_THT:SW_Slide_SPDT_Straight_CK_OS102011MS2Q",
+          25.40, 134.62, {"1": "VBAT_CELL", "2": "VBAT", "3": "NC"}, "C22355741")
+    place("J6", "V2:TWO_PIN", "BAT_LINK", "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+          25.40, 152.40, {"1": "VBAT", "2": "GND"}, "C124377")
+    place("D3", "V2:DIODE", "B5819W", "Diode_SMD:D_SOD-123", 114.30, 10.16, {"2": "5V", "1": "V_SYS"}, "C8598")
+    place("D4", "V2:DIODE", "B5819W", "Diode_SMD:D_SOD-123", 142.24, 10.16, {"2": "VBAT", "1": "V_SYS"}, "C8598")
+    place("R18", "V2:TWO_PIN", "100k", "Resistor_SMD:R_0603_1608Metric", 167.64, 10.16, {"1": "VBAT", "2": "VBAT_ADC"}, "C25803")
+    place("R19", "V2:TWO_PIN", "100k", "Resistor_SMD:R_0603_1608Metric", 193.04, 10.16, {"1": "VBAT_ADC", "2": "GND"}, "C25803")
+    place("C10", "V2:TWO_PIN", "100nF", "Capacitor_SMD:C_0603_1608Metric", 218.44, 10.16, {"1": "VBAT_ADC", "2": "GND"}, "C14663")
+
+    # Isolated V_SYS (OR of 5V USB & VBAT) -> Dual AP2112K LDOs (3.3V_TGT and 1.8V_TGT)
+    place("C1", "V2:TWO_PIN", "10uF", "Capacitor_SMD:C_0805_2012Metric", 114.30, 30.48, {"1": "V_SYS", "2": "GND"}, "C15850")
     place("U1", "V2:AP2112K", "AP2112K-3.3TRG1", "Package_TO_SOT_SMD:SOT-23-5", 114.30, 50.80,
-          {"1": "5V", "2": "GND", "3": "5V", "4": "NC", "5": "3V3_TGT"}, "C51118")
+          {"1": "V_SYS", "2": "GND", "3": "V_SYS", "4": "NC", "5": "3V3_TGT"}, "C51118")
     place("C2", "V2:TWO_PIN", "1uF", "Capacitor_SMD:C_0603_1608Metric", 142.24, 50.80, {"1": "3V3_TGT", "2": "GND"}, "C15849")
     place("U2", "V2:AP2112K", "AP2112K-1.8TRG1", "Package_TO_SOT_SMD:SOT-23-5", 114.30, 76.20,
-          {"1": "5V", "2": "GND", "3": "5V", "4": "NC", "5": "1V8_TGT"}, "C176944")
+          {"1": "V_SYS", "2": "GND", "3": "V_SYS", "4": "NC", "5": "1V8_TGT"}, "C176944")
     place("C3", "V2:TWO_PIN", "1uF", "Capacitor_SMD:C_0603_1608Metric", 142.24, 76.20, {"1": "1V8_TGT", "2": "GND"}, "C15849")
 
     # SW1: 3.3V_TGT / 1.8V_TGT rail selector
@@ -411,9 +452,33 @@ def build_schematic() -> str:
           190.50, 177.80, {"1": "GND", "3": "3V3", "2": "RW_SENSE"}, "C22355741")
     place("R5", "V2:TWO_PIN", "10k", "Resistor_SMD:R_0603_1608Metric", 233.68, 177.80, {"1": "RW_SENSE", "2": "GND"}, "C25804")
 
+    # Optional SSD1306 I2C1 OLED header (GPIO1 SDA / GPIO2 SCL)
+    place("J4", "V2:J_1X4", "OLED_I2C", "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+          91.44, 180.34, {"1": "GND", "2": "3V3", "3": "OLED_SCL", "4": "OLED_SDA"}, "C124377")
+
+    # Passive piezo buzzer (GPIO3 -> R17 -> Q3 BSS138 -> BZ1 + R22 discharge)
+    place("R17", "V2:TWO_PIN", "1k", "Resistor_SMD:R_0603_1608Metric", 116.84, 175.26, {"1": "BUZZ_EN", "2": "Q3_G"}, "C21190")
+    place("R16", "V2:TWO_PIN", "100k", "Resistor_SMD:R_0603_1608Metric", 116.84, 187.96, {"1": "Q3_G", "2": "GND"}, "C25803")
+    place("Q3", "V2:FET3", "BSS138", "Package_TO_SOT_SMD:SOT-23", 139.70, 180.34,
+          {"1": "Q3_G", "2": "GND", "3": "BZ_N"}, "C713688")
+    place("BZ1", "V2:TWO_PIN", "PKMCS0909E", "Buzzer_Beeper:Buzzer_Murata_PKMCS0909E", 162.56, 175.26,
+          {"1": "3V3", "2": "BZ_N"}, "C910763")
+    place("R22", "V2:TWO_PIN", "1k", "Resistor_SMD:R_0603_1608Metric", 162.56, 187.96,
+          {"1": "3V3", "2": "BZ_N"}, "C21190")
+
+    # Target UART console header (GPIO43/44 -> 1k R20/R21 -> USBLC6-2SC6 D6 -> J5)
+    place("R20", "V2:TWO_PIN", "1k", "Resistor_SMD:R_0603_1608Metric", 25.40, 195.58, {"1": "UART_TX", "2": "UART_TX_EXT"}, "C21190")
+    place("R21", "V2:TWO_PIN", "1k", "Resistor_SMD:R_0603_1608Metric", 50.80, 195.58, {"1": "UART_RX", "2": "UART_RX_EXT"}, "C21190")
+    place("D6", "V2:USBLC6", "USBLC6-2SC6", "Package_TO_SOT_SMD:SOT-23-6", 81.28, 195.58, {
+        "1": "UART_TX_EXT", "6": "UART_TX_EXT", "2": "GND",
+        "3": "UART_RX_EXT", "4": "UART_RX_EXT", "5": "3V3",
+    }, "C7519")
+    place("J5", "V2:J_1X3", "UART_HDR", "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical",
+          111.76, 195.58, {"1": "UART_TX_EXT", "2": "UART_RX_EXT", "3": "GND"}, "C124377")
+
     # 4x M2.5 corner mounting holes (non-BOM mechanical, included in schematic for 100% parity)
-    for i, hx in enumerate((30.48, 45.72, 60.96, 76.20), start=1):
-        place(f"H{i}", "V2:MHOLE", "M2.5", "MountingHole:MountingHole_2.5mm", hx, 180.34, {}, in_bom="no")
+    for i, hx in enumerate((137.16, 152.40, 167.64, 182.88), start=1):
+        place(f"H{i}", "V2:MHOLE", "M2.5", "MountingHole:MountingHole_2.5mm", hx, 198.12, {}, in_bom="no")
 
     return (
         '(kicad_sch\n'
@@ -423,9 +488,9 @@ def build_schematic() -> str:
         f'  (uuid "{uid("root")}")\n'
         '  (paper "A4")\n'
         '  (title_block\n'
-        '    (title "ESP32-S3 Super Mini Carrier v2.0")\n'
-        '    (rev "v2.0")\n'
-        '    (comment 1 "Isolated 5V->3.3V/1.8V LDOs, BSS138+AO3401A, SN74LVC2T45+TXS0104E, ESD, 33R, ADC sense")\n'
+        '    (title "ESP32-S3 Super Mini Carrier v2.1")\n'
+        '    (rev "v2.1")\n'
+        '    (comment 1 "Battery+Schottky OR, OLED, Buzzer, Target UART ESD, Dual LDOs, LVC2T45+TXS0104E")\n'
         '  )\n'
         '  (lib_symbols\n'
         + "\n".join(symbols_sexp) + "\n"
