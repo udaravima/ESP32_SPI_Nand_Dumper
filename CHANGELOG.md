@@ -7,6 +7,19 @@ follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **ESP32-S3 Chip Hat KiCad schematic (`hardware/esp32-chip-hat/`).** ERC-clean
+  2-layer carrier design with 3.3 V / 1.8 V selector (`AP2112K-1.8TRG1`),
+  high-side P-FET power switch (`AO3401A` on `GPIO15`) + 250 mA PTC fuse, dual
+  directional `SN74AXC4T774` level shifters, physical `RO/RW` slide switch
+  (`GPIO16`), JLCPCB DRU rules, and BOM (`HAT_PIN_VCC_EN`/`HAT_PIN_RW_SENSE` in
+  `src/board_pins.h`).
+- **Zero-install WebSerial browser UI (`web/`).** Static HTML/CSS/ES-module
+  client talking `NBIN` + Session v5 (`I`/`C`/`G`/`R`/`X`) directly over
+  `navigator.serial` with in-browser SHA-256, entropy, plane-aliasing check,
+  firmware signature scan, and `.bin`/`.meta.json`/`.badpages.json` downloads.
+- **Microwire (`93Cxx`) read-only sequencer (`src/mw_seq.*`).** Supports
+  `93C46..93C86` in 8-bit and 16-bit modes with active-HIGH `CS`, dummy-bit
+  presence check, and verified reads (`test/test_mw/` read-only oracle).
 - **Session v4/v5 surgical commands & headless config.** Added `'R'` (range
   read: `--start-page` / `--pages`), `'X'` (selective page re-read and in-place
   healing: `--fix-badpages`), and `'C'` (runtime config query/update: `--clock`,

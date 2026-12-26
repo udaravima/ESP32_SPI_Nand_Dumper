@@ -13,6 +13,9 @@
   #define NAND_PIN_D3    9   // FSPIHD (SIO3, quad only)
   #define NAND_PIN_CS   10   // FSPICS0
   #define NAND_SPI_HOST SPI2_HOST
+  // Optional ESP32-S3 Chip Hat carrier board control pins (hardware/esp32-chip-hat)
+  #define HAT_PIN_VCC_EN   15  // Active-LOW P-FET target power switch (TGT_VCC_EN#)
+  #define HAT_PIN_RW_SENSE 16  // Physical RO/RW slide switch sense (LOW=RO, HIGH=RW)
 #else
   // ESP32-classic VSPI (SPI3) IOMUX pins.
   #define NAND_PIN_CLK  18
@@ -22,6 +25,9 @@
   #define NAND_PIN_D3   21
   #define NAND_PIN_CS    5
   #define NAND_SPI_HOST SPI3_HOST
+  // Optional Chip Hat carrier board control pins
+  #define HAT_PIN_VCC_EN   25
+  #define HAT_PIN_RW_SENSE 26
 #endif
 
 #endif // BOARD_PINS_H
