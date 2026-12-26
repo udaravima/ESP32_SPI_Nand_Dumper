@@ -6,6 +6,10 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.0-rc.2] - 2026-12-26
+
+Pre-release adding the **ESP32-S3 Super Mini Carrier v2.0 & v2.1 ("Pocket Lab Bench")** KiCad 10 hardware + JLCPCB fab package and the matching `esp32-s3-supermini` firmware target (4 MB flash, 2 MB PSRAM, battery OR-ing & telemetry, optional `SSD1306` `I2C1` OLED, piezo buzzer, ESD-protected Target UART bridge, and runtime `GPIO0` power-cycle). Verified across host pytest, WebSerial tests, native Unity simulators, 3-target ESP32 builds, and KiCad ERC/DRC; **physical bench testing on silicon is still pending.**
+
 ### Added
 - **ESP32-S3 Super Mini Carrier v2.1 — "Pocket Lab Bench" (`hardware/esp32-s3-supermini-carrier/`).**
   Expanded to `82 × 48 mm` with `JST-PH` 2P battery connector (`J7`), SPDT shelf
