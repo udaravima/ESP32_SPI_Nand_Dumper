@@ -42,10 +42,18 @@ pull request — no C required.
    (the third ID byte) so the firmware can tell them apart; otherwise it refuses
    to guess (`E_AMBIGUOUS_ID`).
 
-4. **Check it.** `python3 tools/chipdb.py` validates the whole database and
-   lists what the device will receive. `pio run -e esp32dev` regenerates
-   `src/nand_profiles_generated.h` from `db/` and compiles; a bad entry fails
-   the build with a message naming the chip and the field.
+4. **Check it and regenerate derived files.** `python3 tools/chipdb.py`
+   validates the whole database and lists what the device will receive.
+   Regenerate the committed artifacts checked by CI:
+
+   ```bash
+   python3 tools/gen_profiles.py
+   python3 tools/gen_profiles.py --golden
+   python3 tools/gen_web_catalog.py
+   ```
+
+   `pio run -e esp32dev` also runs `tools/gen_profiles.py` automatically and
+   fails the build if an entry is malformed.
 
 5. **Verify a dump**, then open a PR.
 
@@ -63,7 +71,7 @@ generated: do not edit them. To refresh them from a newer flashrom:
 git clone https://github.com/flashrom/flashrom /tmp/flashrom
 python3 tools/import_flashrom.py /tmp/flashrom --dry-run -v   # what would change
 python3 tools/import_flashrom.py /tmp/flashrom
-python3 tools/chipdb.py && python3 tools/gen_profiles.py && python3 tools/gen_profiles.py --golden
+python3 tools/chipdb.py && python3 tools/gen_profiles.py && python3 tools/gen_profiles.py --golden && python3 tools/gen_web_catalog.py
 ```
 
 Only facts are imported (ID, size, voltage, 4-byte addressing, flashrom's read
@@ -89,10 +97,12 @@ W25Q128JV:
 
 ```bash
 pip install -r requirements-dev.txt
-python3 -m pytest        # host tools, chip DB, wire-format cross-checks
-pio test -e native       # pure C logic, golden profile blobs, simulated NAND
+python3 -m pytest -q     # host tools, chip DB, wire-format & JS parity checks
+node --test web/*.test.mjs # OpenFlash Studio protocol & analysis tests
+pio test -e native       # pure C logic, golden profile blobs, simulated chips
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the same checks on every pull
-request, plus firmware builds for `esp32dev` and `esp32-s3-devkitc-1` and a check
-that `src/nand_profiles_generated.h` and the golden blobs match `db/`.
+request, plus firmware builds for `esp32dev`, `esp32-s3-devkitc-1`, and
+`esp32-s3-supermini`, and verifies that `src/nand_profiles_generated.h`,
+`test/test_profile/golden_blobs.h`, and `web/chips_catalog.json` match `db/`.

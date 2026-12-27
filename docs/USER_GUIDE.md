@@ -1,96 +1,143 @@
 # User Guide
 
-Everything you need to operate the dumper: wiring, the config menu, ECC and read
-modes, the dump workflow, post-processing, and troubleshooting. If you just want
-a first dump fast, start with the [Quick Start](QUICKSTART.md). To modify the
-firmware or add a chip, see the [Developer Guide](DEVELOPER_GUIDE.md).
+Everything you need to install and operate the dumper: wiring, flashing, the
+serial config menu, OpenFlash Studio (`web/`), ECC and read modes, Session v5
+CLI options, post-processing, and troubleshooting. For the fastest first dump,
+start with the [Quick Start](QUICKSTART.md). To modify firmware or add a chip,
+see the [Developer Guide](DEVELOPER_GUIDE.md).
 
 ## Contents
 
 - [What this tool does](#what-this-tool-does)
+- [Installation](#installation)
 - [Hardware](#hardware)
 - [Building and flashing](#building-and-flashing)
 - [The config menu](#the-config-menu)
+- [OpenFlash Studio (`web/`)](#openflash-studio-web)
 - [ECC: raw vs corrected](#ecc-raw-vs-corrected)
 - [Read modes: single and quad](#read-modes-single-and-quad)
 - [SPI NOR chips](#spi-nor-chips)
 - [Serial EEPROMs (24xx, 25xx)](#serial-eeproms-24xx-25xx)
 - [Running a dump](#running-a-dump)
 - [The metadata sidecar](#the-metadata-sidecar)
-- [Post-processing](#post-processing)
+- [Post-processing & triage](#post-processing--triage)
 - [Repairing dumps by majority vote](#repairing-dumps-by-majority-vote)
 - [Understanding the raw layout](#understanding-the-raw-layout)
 - [Troubleshooting](#troubleshooting)
 
 ## What this tool does
 
-It reads a SPI NAND or SPI NOR flash chip page by page and streams the raw contents over
-WiFi/TCP to your PC. It **auto-detects** the chip from its JEDEC ID, so geometry
-(page size, block count, spare size) is filled in for you. The raw stream
-includes each page's spare/OOB area; a post-processing step strips that to a
-clean firmware image.
+It reads **SPI NAND**, **SPI NOR**, and **I2C/SPI serial EEPROMs** page by page
+and streams CRC32-framed dumps over **USB-CDC (`NBIN`)** or **WiFi/TCP** to
+either the `dump.py` CLI or the zero-install **OpenFlash Studio** browser UI. It
+also exposes a read-only `flashrom` **`serprog`** interface (`SERP`).
 
-The tool is read-only — it never programs or erases the chip.
+The chip is **auto-detected** from its JEDEC ID (with **SFDP** for NOR and
+**ONFI 1.0** for NAND), so geometry is pre-filled for you. The tool is
+strictly read-only — it never programs or erases the chip.
+
+## Installation
+
+### 1. Clone & install Python dependencies
+
+```bash
+git clone https://github.com/udaravima/ESP32_SPI_Nand_Dumper.git
+cd ESP32_SPI_Nand_Dumper
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt pyserial
+```
+
+- `requirements-dev.txt` installs `pyyaml` and `pytest`.
+- `pyserial` is optional and only required for `dump.py --serial`.
+
+### 2. Install PlatformIO
+
+```bash
+pip install platformio
+```
+
+*(Or use the PlatformIO IDE extension in VS Code.)*
+
+### 3. Linux USB serial permissions & `cdc_acm` check
+
+Add your user to the serial group (log out and back in once):
+
+```bash
+sudo usermod -aG dialout "$USER"   # Debian/Ubuntu (use 'uucp' on Arch/Manjaro)
+```
+
+For **ESP32-S3** boards using native USB-CDC (`303a:1001`, *USB JTAG/serial
+debug unit*), the Linux kernel requires the `cdc_acm` driver to create
+`/dev/ttyACM0`. If the device shows up in `dmesg` without `/dev/ttyACM0`:
+
+```bash
+grep -rn cdc_acm /etc/modprobe.d/
+sudo modprobe cdc_acm
+```
+
+If an `/etc/modprobe.d/*.conf` file contains `blacklist cdc_acm`, comment that
+line out and rebuild initramfs (`sudo update-initramfs -u` on Debian/Ubuntu).
+
+### 4. Browser / Node.js
+
+- **OpenFlash Studio (`web/`):** Desktop **Chrome or Edge** for live WebSerial;
+  any modern browser works for offline `.bin` inspection. No build step needed.
+- **Node.js 22+ (optional):** Only required to run `node --test web/*.test.mjs`.
 
 ## Hardware
 
-ESP32 I/O is **3.3 V**. A 3.3 V NAND wires directly. A **1.8 V** part (e.g. the
-Micron `MT29F2G01ABBGD` variant) must go through a level shifter on every signal
+ESP32 I/O is **3.3 V**. A 3.3 V chip wires directly. A **1.8 V** part (e.g.
+`MT29F2G01ABBGD`, `W25Q128JW`) must go through a level shifter on every signal
 line — do not connect it directly.
+
+Ready-made KiCad 10 carrier PCBs in this repo handle level shifting, rail
+isolation, ESD clamping, and power cycling:
+
+- **[ESP32-S3 Super Mini Carrier v2.1](../hardware/esp32-s3-supermini-carrier/README.md)** — `82 × 48 mm`, bidirectional Quad-SPI & I2C, battery OR-ing, `VBAT`/`V_TGT` telemetry, optional `SSD1306` OLED, piezo buzzer, ESD-protected Target UART bridge.
+- **[ESP32-S3 Chip Hat v1.0](../hardware/esp32-chip-hat/README.md)** — `56 × 38 mm` reference carrier for DevKitC (`SN74AXC4T774`).
 
 ### Wiring
 
-| NAND pin | Function | ESP32-classic | ESP32-S3 |
-|---|---|---|---|
-| CLK | SPI clock | GPIO 18 | GPIO 12 |
-| DI / SIO0 | MOSI / data 0 | GPIO 23 | GPIO 11 |
-| DO / SIO1 | MISO / data 1 | GPIO 19 | GPIO 13 |
-| WP# / SIO2 | data 2 (quad only) | GPIO 22 | GPIO 14 |
-| HOLD# / SIO3 | data 3 (quad only) | GPIO 21 | GPIO 9 |
-| CS# | chip select | GPIO 5 | GPIO 10 |
-| VCC | power | 3V3 | 3V3 |
-| GND | ground | GND | GND |
+| Chip pin | Function | ESP32-classic | ESP32-S3 DevKitC | ESP32-S3 Super Mini |
+|---|---|---|---|---|
+| CLK | SPI clock | GPIO 18 | GPIO 12 | GPIO 12 |
+| DI / SIO0 | MOSI / data 0 | GPIO 23 | GPIO 11 | GPIO 11 |
+| DO / SIO1 | MISO / data 1 | GPIO 19 | GPIO 13 | GPIO 13 |
+| WP# / SIO2 | data 2 (quad only) | GPIO 22 | GPIO 14 | **GPIO 8** |
+| HOLD# / SIO3 | data 3 (quad only) | GPIO 21 | GPIO 9 | GPIO 9 |
+| CS# | chip select | GPIO 5 | GPIO 10 | GPIO 10 |
+| VCC | power | 3V3 | 3V3 | 3V3 (or Carrier `V_TGT`) |
+| GND | ground | GND | GND | GND |
 
-The pins are defined in [../src/board_pins.h](../src/board_pins.h). Classic uses
-the VSPI (SPI3) IOMUX pins; the S3 uses the FSPI (SPI2) IOMUX pins on GPIO9–14,
-chosen to avoid the S3's internal flash/PSRAM pins.
+Pins live in [../src/board_pins.h](../src/board_pins.h). Classic uses VSPI
+(`SPI3_HOST`); both S3 targets use FSPI (`SPI2_HOST`).
 
 ### Signal integrity
 
-Long breadboard wires are the #1 cause of read errors at higher clocks. Keep them
-short, add a 100 nF decoupling capacitor across VCC/GND near the chip, and if you
-see mismatches drop the SPI clock (the menu defaults to a safe 1 MHz).
+Long breadboard wires are the #1 cause of read errors at higher clocks. Keep
+them short, place a 100 nF decoupling capacitor across VCC/GND near the chip,
+and run **`[K]`** auto-clock calibration (or drop to 1 MHz) if you see retries.
 
 ### Write protection (belt and suspenders)
 
-The firmware is **provably read-only** — it issues only read/reset/feature opcodes
-and never sends WRITE ENABLE (06h), PROGRAM, or ERASE — and the chip powers up with
-all blocks locked (BP bits set, WEL = 0). So the software alone cannot modify the
-chip. If you want hardware to back that up:
+The firmware is **provably read-only** — it issues only read/reset/feature
+opcodes and never sends WRITE ENABLE (`06h`), PROGRAM, or ERASE — and chips
+power up locked (`WEL = 0`). Optional hardware backups:
 
-- **10 kΩ pull-up on CS# to 3V3 (recommended).** During ESP32 boot/reset the GPIOs
-  float briefly; a pull-up keeps the chip *deselected* through that window, so no
-  bus noise can be latched as a command. GPIO5 is a strapping pin (often already
-  pulled up) but an explicit resistor makes it certain.
-- **Tie WP# low to freeze the block-lock bits (single mode only).** Per the
-  datasheet, WP# low provides "hardware write protection to freeze BP bits" — it
-  stops any command from *unlocking* the already-locked blocks. **Caveat / trap:**
-  WP# and HOLD# double as the SIO2/SIO3 data lines in **quad** mode, so this only
-  applies when reading single-x1. In quad you cannot use WP# for protection — rely
-  on the read-only firmware and the power-on lock instead.
-
-Because the firmware sends no write/erase, these are extra insurance, not a
-prerequisite for safe dumping.
+- **10 kΩ pull-up on CS# to 3V3** keeps the chip deselected while ESP32 GPIOs float during reset.
+- **Tie WP# low (single mode only)** freezes block-lock bits. In quad mode WP#/HOLD# act as SIO2/SIO3, so rely on the read-only firmware and power-on lock.
 
 ## Building and flashing
 
 ```bash
-pio run -e esp32dev -t upload             # ESP32-classic
-pio run -e esp32-s3-devkitc-1 -t upload   # ESP32-S3
+pio run -e esp32dev -t upload                                        # ESP32-classic
+pio run -e esp32-s3-devkitc-1 -t upload                              # ESP32-S3 DevKitC
+pio run -e esp32-s3-supermini -t upload --upload-port /dev/ttyACM0   # ESP32-S3 Super Mini
 ```
 
-Each build regenerates the compiled chip table from the chip database (`db/`), so
-if you add a chip you just rebuild.
+Each build automatically regenerates `src/nand_profiles_generated.h` from `db/`.
 
 ## The config menu
 
@@ -100,173 +147,157 @@ Open the serial monitor after flashing:
 pio device monitor -b 115200
 ```
 
-The menu shows the detected chip and lets you change settings without reflashing:
+At boot, `setup()` prints the runtime capability report and opens the menu
+(on `esp32-s3-supermini`, an extra Carrier v2.1 status banner displays `V_TGT`,
+`RO/RW` interlock, battery voltage/`%`, OLED status, and buzzer state):
 
 ```
-  ESP32 SPI NAND Dumper v3.1.1 — Config
-  Detected: MT29F2G01ABAGD (0x2C 0x24)
+  ESP32 SPI Flash Dumper v4.0.0-rc.3 — Config
+  Target rail: 3300 mV (3.3V) | Interlock: RO  ([V] power-cycle)
+  Battery:     USB only | OLED: none | [Q] Buzzer: ON | [U] UART bridge
+  Detected: spi-nand MT29F2G01ABAGD (0x2C 0x24 0x2C)
   -- Network --
   [1] WiFi SSID / [2] Password / [3] TCP Port
   -- SPI --
-  [4] SPI Clock / [5] Read Mode / [6] Verify / [7] Max Retries
+  [4] SPI Clock / [K] Auto-calibrate SPI clock (1..40 MHz ladder)
+  [5] Read Mode / [6] Verify / [7] Max Retries
   [B] Batch pages/write: 1 (per-page)
   [E] ECC on read:  OFF (raw)
   -- NAND Geometry --
   [8] Page Size / [9] Pages/Block / [0] Total Blocks
-  [S] START
+  [S] START dump with above settings
 ```
 
-Settings are saved to the ESP32's NVS on **[S]**, so later boots skip re-entry.
-At boot the firmware also prints a **runtime capability report** (chip model,
-cores, clock, free heap/PSRAM, flash) — queried live, so the same binary adapts to
-any ESP32 variant. **[B] Batch pages/write** is a throughput knob: it coalesces
-that many page-frames into one TCP write (1 = per-page). Higher values cut
-per-write overhead when WiFi is the bottleneck; the value is auto-clamped to what
-the board's free memory can hold. Try a few and watch the MB/s to find your best.
+Press **S** to save settings to NVS and enter the serve loop. Once in the serve
+loop, press **`M`** anytime over serial to reopen the menu live (and remember
+to close `pio device monitor` before opening `--serial` or WebSerial).
 
 | Option | What it controls |
 |---|---|
-| `1` `2` `3` | WiFi SSID, password, TCP port (default 3333) |
-| `4` | SPI clock — presets 1/5/10/20/40 MHz or custom. **Lower it if you see retries.** |
-| `5` | Read mode — Single x1 (reliable) or Quad x4 (faster; self-tested, see below) |
+| `1` `2` `3` | WiFi SSID, password, TCP port (default `3333`) |
+| `4` | SPI clock (`1/5/10/20/40 MHz` or custom Hz); in I2C mode toggles `100/400 kHz` |
+| `K` | Auto-calibrate SPI clock ladder (`1..40 MHz`, verified twice against `1 MHz` baseline) |
+| `5` | Read mode — Single x1 (reliable) or Quad x4 (self-tested with fallback) |
 | `6` | Verify — read each page twice and compare |
 | `7` | Max retries on a verify mismatch |
-| `E` | ECC on read — OFF (raw) or ON (corrected); see next section |
-| `8` `9` `0` | Geometry — page size, pages per block, total blocks (pre-filled from the detected chip; override for an unknown chip) |
-| `S` | Start the dump with the shown settings |
+| `B` | Batch pages/write — coalesce N page-frames per TCP/USB write (auto-clamped to free heap) |
+| `E` | ECC on read — OFF (raw) or ON (corrected); NAND only |
+| `8` `9` `0` | Manual geometry override (NAND page/ppb/blocks or NOR size in KiB) |
+| `F` | Cycle family (`NAND / NOR / I2C EEPROM / SPI EEPROM`) when no ID is detected |
+| `C` | Choose chip when multiple resident parts share the same JEDEC ID |
+| `P` / `R` | Pick serial EEPROM part / rescan I2C or re-read SPI status |
+| `V` | *(Super Mini Carrier v2.1)* Runtime `700 ms` target power-cycle (also via onboard `GPIO0` `BOOT` button) |
+| `Q` | *(Super Mini Carrier v2.1)* Toggle piezo buzzer mute |
+| `U` | *(Super Mini Carrier v2.1)* Enter `3.3 V` Target UART console bridge on `J5` (`115200` baud; exit with **`Ctrl+]`**) |
+| `S` | Save config to NVS and start serving dumps |
 
-If the chip isn't in the registry, the menu says `Detected: UNKNOWN` and you set
-geometry manually with `8`/`9`/`0`. Better: add it to `db/chips/` (see the
-[Developer Guide](DEVELOPER_GUIDE.md#adding-a-chip)).
+## OpenFlash Studio (`web/`)
+
+**OpenFlash Studio** is a zero-install, zero-CDN static 6-tab workbench that
+talks **Session v5** directly over USB WebSerial (`NBIN`) in Chrome/Edge and
+also works **100% offline** on saved `.bin` files in any modern browser:
+
+```bash
+python3 -m http.server --directory web 8000
+# Open http://localhost:8000 in Chrome or Edge
+```
+
+| Tab | What it does |
+|---|---|
+| **1. Identify & Chip DB** | Connects over WebSerial, runs `'I'`, searches all 397 chips in `web/chips_catalog.json`, stages/arms non-resident profiles (`'P'`/`'A'`), and shows interactive Carrier v2.1 / clip pinout SVGs. |
+| **2. Dump & Heal** | Configures clock/ECC/mode/verify (`'C'`), runs full (`'G'`) or range (`'R'`) dumps with MB/s sparkline and live O(1) hover page-health heatmap, and heals bad pages (`'X'`). |
+| **3. Hex & OOB Inspector** | Virtualized Hex + ASCII + Main/OOB/BBM viewer scaling to 256 MiB, byte decoder, pattern search, and browser-side ECC/OOB stripper. |
+| **4. Verify, Diff & Repair** | Per-page CRC audit, 2-plane aliasing gauge, multi-dump diff, and majority-vote repair. |
+| **5. Firmware Triage & Carve** | SHA-256, Shannon entropy map, 11 firmware signatures (`UBI#`, SquashFS, uImage, FDT/DTB, JFFS2, gzip, XZ, cpio, ELF, etc.), and `<dialog>` slice carver. |
+| **6. Target UART Console** | Drives the Carrier v2.1 `[U]` UART bridge on `J5` with smooth `rAF`-coalesced output. |
 
 ## ECC: raw vs corrected
 
-SPI NAND chips have an on-die ECC engine that corrects bit errors on read. It
-powers up **enabled**, but this tool defaults it **OFF** for dumping. The choice
-matters:
+SPI NAND chips have an on-die ECC engine that powers up **enabled**. This tool
+defaults it **OFF** for dumping:
 
-- **OFF (raw)** — the array is read with no correction; you capture the literal
-  stored bits, including the ECC parity bytes in the spare. This is **lossless**:
-  keep it as the archival original, and majority-vote across several dumps
-  (`verify_dump.py`) to repair random flips. *Caveat:* Micron does not publish the
-  on-die ECC algorithm or parity layout, so you cannot practically re-derive its
-  correction offline from the parity — for a corrected image, re-read with ECC ON.
-  Choose OFF for forensics, wear analysis, or when you don't trust the controller.
-- **ON (corrected)** — the engine corrects up to 8 bits/sector and, as of the
-  latest firmware, **reports uncorrectable pages** on the serial console (a count
-  plus the first 20 page indices). The data is cleaner and immediately mountable
-  after stripping, but the raw parity is gone. Choose this when you want the
-  working filesystem — and watch the ECC summary for uncorrectable pages.
-
-The asymmetry is the reason for the OFF default: a raw dump keeps everything
-(parity included), while a corrected dump discards the parity for good. If you
-later want correction, re-read with ECC ON — the chip applies its own algorithm.
-The mode you used is recorded in the metadata sidecar.
+- **OFF (raw)** — literal stored bits including ECC parity bytes. Lossless for
+  forensics and multi-dump majority voting. Because vendors rarely publish the
+  on-die ECC layout, re-read with ECC ON when you want a corrected image.
+- **ON (corrected)** — the chip corrects bit errors on read and the firmware
+  reports uncorrectable / refresh-recommended counts plus the first 20 bad page
+  indices.
 
 ## Read modes: single and quad
 
-**Single x1** uses one data line (`0Bh` fast read) and is the reliable default.
-**Quad x4** uses all four data lines (`6Bh`) for ~4× throughput but needs SIO2/SIO3
-wired and good signal integrity.
-
-When you select Quad, the firmware runs a **self-test at boot**: it reads one page
-via quad and via single and compares them. If they differ (bad wiring, or a chip
-whose quad path isn't supported), it prints a warning and **falls back to single
-x1** automatically. So selecting quad can never silently corrupt a dump — worst
-case it quietly runs single.
+**Single x1** (`0Bh`) is the reliable default. **Quad x4** (`6Bh`) is faster
+when SIO2/SIO3 are wired cleanly. When Quad is selected, the firmware runs a
+self-test comparing quad vs single and **automatically falls back to single x1**
+on mismatch. With verify on, repeated per-page quad disagreements also fall
+back to single for the rest of the dump.
 
 ## SPI NOR chips
 
-The same board and wiring read SPI NOR flash (W25Q, MX25L, GD25Q and the many
-other 8-pin "25-series" parts). The firmware tells the two families apart from
-how the chip answers the read-ID command, so there is nothing to select for a
-known chip. What differs for NOR:
+The same wiring reads 25-series SPI NOR flash (`W25Q`, `MX25L`, `GD25Q`, ...):
 
-- There is no spare area and no on-die ECC, so **[E]** and the bad-block marker
-  do not apply, and the raw dump already is the flash image. `ecc_stripper.py`
-  just copies it.
-- The dump is sent in 4 KiB units; the header's flag bit 4 marks a NOR dump and
-  `dump.py` names the file `nor_raw_dump_<time>.bin`.
-- Chips above 16 MiB are read with 4-byte addresses. Parts that use the `B7h`
-  mode switch are put back into 3-byte mode when the dump ends.
-- A chip that is neither in the firmware nor in `db/` can still be dumped if it
-  carries an SFDP table (most parts since about 2011): the firmware reads its
-  size and read commands from the chip itself and shows it as `SFDP-XXYYZZ`.
-- Otherwise the menu shows **[F] Family** to switch an unknown chip to NOR and
-  **[8] Size** to enter its size in KiB.
-- Quad reads need the chip's QE bit, which the firmware never writes. If QE is
-  clear the menu says so and the dump runs single; WiFi limits the speed
-  anyway.
-- 1.8 V NOR parts (`...W` suffixes such as W25Q128JW) need a level shifter, as
-  with NAND. The firmware warns when the profile says so.
+- No spare area or on-die ECC; raw dump is already the clean flash image (`nor_raw_dump_<time>.bin`).
+- Sent in 4 KiB units (header flag bit 4 marks NOR).
+- Chips > 16 MiB use 4-byte addressing (`B7h` mode restored on exit).
+- Chips absent from the 366-chip table are auto-configured from **JESD216 SFDP**.
+- Firmware never writes status registers, so quad mode runs only if QE is already set.
 
 ## Serial EEPROMs (24xx, 25xx)
 
-The same SOIC-8 clip reads serial EEPROMs: I2C **24xx** parts (24C01 up to
-24CM02, also sold as AT24C, 24LC/24AA, M24C, CAT24C, BR24G) and SPI **25xx**
-parts and FRAMs (25LC/25AA, AT25, M95, MB85RS). `python3 tools/chipdb.py --list
---family i2c-eeprom` (or `spi-eeprom`) lists them. Reading only; nothing is
-ever written.
+Reads I2C **24xx** (`24C01..24CM02`) and SPI **25xx**/FRAM parts in the same
+SOIC-8 clip (`python3 tools/chipdb.py --list --family i2c-eeprom` /
+`spi-eeprom`). For 24xx, SDA lands on D0 (MOSI) and SCL on CLK; the firmware
+releases SPI, runs I2C on those pins, and biases A0/A2/WP high and A1 low (add
+4.7 kΩ external pull-ups for 400 kHz or long leads).
 
-**No wiring change.** A 24xx has the same footprint as a 25xx, so in the clip
-its SDA lands on D0 (MOSI) and SCL on CLK. In I2C mode the firmware frees the
-SPI bus, runs I2C on those two pins, and only weakly biases the others: A0
-(on CS) and A2 (on D2) up, A1 (on D1) down, and WP (on D3) up, which
-write-protects the part. The internal pull-ups are weak; for 400 kHz or long
-wires add 4.7 kΩ from SDA and SCL to 3V3.
-
-**EEPROMs have no ID**, so you name the part:
-
-- At boot, when nothing answers read-ID, the firmware probes for an EEPROM:
-  an I2C scan of 0x50..0x57 and the SPI status register. If one answers, the
-  menu switches to that family and shows **[P] Pick part**, marking the 24xx
-  parts whose address pattern does not fit the scan. The pick is saved and
-  reused on the next boot if the part still answers.
-- **[F] Family** cycles NAND, NOR, I2C EEPROM and SPI EEPROM; **[R]** rescans;
-  for I2C, **[4]** toggles 100/400 kHz.
-- Or pick from the PC: `python3 dump.py --chip AT24C256` (any alias works).
-  The device still checks the part is there: an I2C part must answer at every
-  address it occupies (a 24C16 at all eight), a SPI part must return a sane
-  status. With no `--chip`, `dump.py` prints the parts that fit the scan.
-
-**Pick the right size.** The part cannot tell the firmware its size. A wrong
-pick gives a wrong dump (wrapped or short), but not a write: the firmware never
-ends an address with a STOP, and WP is held high in the clip. Read the marking
-on the package; `24C02`, `24LC256`, `AT24C512` and so on name the size in kbit.
-
-The dump is written as `eeprom_raw_dump_<time>.bin`; it is the exact memory
-image, with no spare area to strip.
+Because EEPROMs have no JEDEC ID, pick the part with **`[P]`** in the menu or
+`python3 dump.py --chip AT24C256` (any alias works). The device verifies
+presence (I2C ACK mask or SPI status register) before reading. Output is saved
+as `eeprom_raw_dump_<time>.bin`.
 
 ## Running a dump
 
-1. Pass the address the serial monitor printed with `--ip` (remembered in a
-   local `dump.config.json` afterwards, so later runs need no flag):
-2. Run it:
+### WiFi TCP (default)
 
-   ```bash
-   python3 dump.py --ip 192.168.1.42   # first time
-   python3 dump.py                     # thereafter
-   ```
+```bash
+python3 dump.py --ip esp-dumper.local   # mDNS (or --ip 192.0.2.42 from serial log)
+python3 dump.py                         # remembered in dump.config.json
+```
 
-`dump.py` connects, asks the ESP32 which chip it detected, sends the trigger, reads the geometry header the ESP32 sends,
-and streams the dump to `target/nand_raw_dump_<timestamp>.bin`, printing progress.
-Because it learns the geometry from the header, you never have to configure page
-size or total size on the PC side — they can't get out of sync with the firmware.
+### Direct USB-CDC binary mode (`NBIN`)
 
-**Chips the firmware doesn't know.** If the chip is in the database (`db/`) but
-not compiled into the firmware, `dump.py` sends its profile to the ESP32 before
-the dump. The ESP32 checks it (including that the profile's ID matches the chip
-it read), echoes it back, and only uses it once `dump.py` confirms the echo. If
-several chips share the ID, `dump.py` asks which one you have and remembers the
-answer in `dump.config.json`. Without a PC, the serial menu offers **[C] Choose
-chip** for a shared ID; the pick is saved in the ESP32's flash and reused on
-every boot with that chip. To use a specific profile, pass `--chip NAME`
-(the ID check still applies). Chips that are in neither the firmware nor the
-database are dumped with the geometry set in the serial menu, as before.
+No WiFi required (requires `pyserial` and `pio device monitor` closed):
 
-For the Micron MT29F2G01 the expected size is **286,261,248 bytes**
-(2048 blocks × 64 pages × 2176 bytes). If `dump.py` warns that it received fewer
-bytes than expected, something interrupted the stream — see Troubleshooting.
+```bash
+python3 dump.py --serial /dev/ttyACM0
+python3 dump.py --serial /dev/ttyACM0 --baud 921600   # baud ignored on native USB-CDC
+```
+
+### Session v5 headless flags & surgical reads
+
+```bash
+# Override runtime config for this run without entering the menu ('C')
+python3 dump.py --clock 10000000 --ecc off --single --retries 3 --batch 8
+
+# Read only a slice of pages ('R')
+python3 dump.py --start-page 0 --pages 64
+
+# Re-read only pages listed in <dump>.badpages.json and patch in place ('X')
+python3 dump.py --fix-badpages target/nand_raw_dump_*.bin
+
+# Push a specific non-resident profile from db/ (ID is still cross-checked)
+python3 dump.py --chip W25Q128JV
+```
+
+### Read-only `flashrom` `serprog` mode (`SERP`)
+
+After the board is in the serve loop, `SERP` exposes a strictly read-only
+`serprog` bridge (write/erase/status-mutation opcodes return `S_NAK`).
+
+```bash
+flashrom -p serprog:dev=/dev/ttyACM0:921600 -r bios.bin
+```
+
+*(For full MT29F2G01 NAND dumps, expected size is **286,261,248 bytes**: 2048 blocks × 64 pages × 2176 bytes.)*
 
 ## The metadata sidecar
 
@@ -285,71 +316,47 @@ Alongside each dump, `dump.py` writes `<dump>.bin.meta.json`:
 }
 ```
 
-This records exactly how the dump was taken. `ecc_stripper.py` reads it so
-post-processing uses the right geometry automatically.
-
-## Post-processing
-
-Strip the spare/OOB area to get a clean, main-area-only image:
+## Post-processing & triage
 
 ```bash
+# Fast triage: SHA-256, Shannon entropy, erased/zero %, plane check, signatures
+python3 tools/triage_dump.py target/nand_raw_dump_*.bin
+
+# CRC health report + triage in one command
+python3 verify_dump.py target/nand_raw_dump_*.bin --triage
+
+# Strip spare/OOB using geometry and bad-block marker from sidecar (or --profile)
 python3 ecc_stripper.py target/nand_raw_dump_*.bin target/clean.bin \
         --meta target/nand_raw_dump_*.bin.meta.json
 ```
 
-Without a sidecar, name the chip (its geometry comes from `db/`) or pass the
-geometry explicitly:
-
-```bash
-python3 ecc_stripper.py raw.bin clean.bin --profile DS35Q1GA
-python3 ecc_stripper.py raw.bin clean.bin \
-        --page-size 2176 --spare-size 128 --pages-per-block 64
-```
-
-**Bad blocks:** where the factory bad-block marker sits differs by vendor, so
-the stripper takes it from the chip's profile: the marker's offset in the spare,
-its width, the "good" value, and which pages of the block carry it (the DS35's
-marker is 2 bytes; some chips mark the last page). The profile is the one named
-by `--profile`, else the one recorded in the sidecar, else the classic default
-of one byte at spare[0] of the first page. A block is bad if any marker byte
-differs from the good value, and it is written as `0xFF` padding so filesystem
-offsets stay aligned. The stripper prints which marker it used and the bad
-blocks it found. Markers are only reliable in raw (ECC off) dumps.
+Without a sidecar, pass `--profile DS35Q1GA` or explicit `--page-size`,
+`--spare-size`, `--pages-per-block`. Bad blocks use the vendor profile's
+marker offset, width, good value, and page position, padded with `0xFF` to keep
+filesystem offsets aligned.
 
 ## Repairing dumps by majority vote
 
-If you take several dumps of the same chip (useful with ECC off on a noisy
-setup), compare and repair them:
+**CRC-aware repair (preferred for proto-v2 dumps):**
+
+```bash
+python3 verify_dump.py d1.bin d2.bin d3.bin -o fixed.bin
+```
+
+Uses each page's CRC verdict from `<dump>.badpages.json` first and only
+majority-votes where every dump flagged the page bad.
+
+**Byte-level majority vote (no CRC verdicts):**
 
 ```bash
 python3 tools/binary_compare_fix.py dump1.bin dump2.bin dump3.bin \
         -o target/corrected.bin -r target/report.txt
 ```
 
-With 3+ files it fixes each disagreeing byte by majority vote and writes a report
-listing every byte that differed and which files were wrong. With 2 files it can
-only flag differences, not resolve them.
-
-**CRC-aware repair (preferred for proto-v2 dumps).** Because each page now carries
-a CRC verdict recorded in `<dump>.badpages.json`, `verify_dump.py` can do something
-smarter than blind majority: for each page it takes a copy that *passed* its CRC,
-and only majority-votes where every dump flagged the page bad.
+**Plane-select bug check (older MT29F2G01 dumps):**
 
 ```bash
-python3 verify_dump.py dump.bin                       # health report for one dump
-python3 verify_dump.py d1.bin d2.bin d3.bin -o fixed.bin   # CRC-aware repair
-```
-
-It reports how many pages came from a known-good copy vs needed majority voting.
-
-**Checking an older MT29F2G01 dump for the plane-select bug.** Firmware before
-the plane-select fix read every odd block of 2-plane chips from the wrong plane:
-each page of an odd block is expected to read back as a copy of the previous even block's last
-page. CRC and verify can't catch this because the mistake is identical on every
-run. Check an existing dump with:
-
-```bash
-python3 tools/check_planes.py target/dump.bin   # exit 1 = affected, re-dump it
+python3 tools/check_planes.py target/dump.bin   # exit 1 = affected, re-dump
 ```
 
 ## Understanding the raw layout
@@ -358,20 +365,19 @@ Each raw page for the MT29F2G01 is **2176 bytes = 2048 main + 128 spare**:
 
 - bytes `0..2047` — main data (4 × 512-byte ECC sectors)
 - byte `2048` — bad-block marker (`0x00` = bad, `0xFF` = good)
-- bytes `2049..2175` — spare: user metadata and the on-die ECC parity
-
-> A router's Linux log may report "OOB size: 64" for this chip. That's the
-> MTD-visible free OOB after the ECC layout reserves the rest; the physical spare
-> is 128 bytes and the dump captures all of it.
+- bytes `2049..2175` — spare: user metadata and on-die ECC parity
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| Verify retries > 0, mismatches | Lower SPI clock (menu `4` → 1 MHz), shorten wires, add a 100 nF cap, take multiple dumps and run `binary_compare_fix.py` |
-| Quad self-test failed | Nothing to fix — it already fell back to single x1; the dump is valid. Check all four data lines if you want quad speed |
-| Dump shorter than expected | Check the serial monitor for errors; verify power and wiring; retry at a lower clock |
-| Odd blocks repeat the previous block's last page (MT29F2G01) | Dump taken before the plane-select fix; confirm with `tools/check_planes.py` and re-dump |
-| `Detected: UNKNOWN` | Enter geometry via menu `8`/`9`/`0`, or add the chip to `db/chips/` |
-| WiFi won't connect | Re-check SSID/password (menu `1`/`2`) and that the board is in range |
-| `dump.py` can't connect | Confirm `--ip` (or saved `dump.config.json`) matches the serial monitor and both are on the same network |
+| `/dev/ttyACM0` missing on ESP32-S3 (`303a:1001`) | Run `sudo modprobe cdc_acm`; check `grep -rn cdc_acm /etc/modprobe.d/` for `blacklist cdc_acm`. Verify `dialout`/`uucp` group membership. |
+| `--serial` or WebSerial port busy / no reply | Close `pio device monitor` first. On fresh boot, press **`S`** once to exit `config_menu()` (`Select> `) into the serve loop. |
+| Verify retries > 0, mismatches | Run **`[K]`** auto-clock calibration, drop to 1 MHz, shorten wires, add a 100 nF cap, or repair across dumps with `verify_dump.py` / `binary_compare_fix.py`. |
+| Quad self-test failed | Already fell back to single x1; dump is valid. Check SIO2/SIO3 wiring (`GPIO 8` on Super Mini, `GPIO 14` on DevKitC). |
+| Dump shorter than expected | Check serial log for errors or power dips; heal missing/bad pages with `--fix-badpages` or OpenFlash Studio. |
+| Carrier v2.1 `3.3 V` drops on battery only | `D4` Schottky drop + `U1` LDO dropout require `VBAT ≳ 3.8 V` for regulated `3.3 V`; plug in USB-C on a low cell. |
+| Odd blocks repeat previous block's last page | Pre-fix MT29F2G01 dump; confirm with `tools/check_planes.py` and re-dump. |
+| `Detected: UNKNOWN` | Set geometry via menu `8`/`9`/`0`, push via `--chip`, or add to `db/chips/`. |
+| WiFi won't connect | Re-check SSID/password (menu `1`/`2`), or use USB-CDC (`--serial` / OpenFlash Studio). |
+| `dump.py` can't connect over WiFi | Confirm `--ip esp-dumper.local` (or serial-log IP) and same LAN/subnet. |
