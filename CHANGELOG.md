@@ -29,6 +29,19 @@ follow [Semantic Versioning](https://semver.org/).
 - Clean `dump.py` dumps are shown as CRC-verified instead of "unverified".
 
 ### Added
+- **57 more SPI NAND chips, imported from other open projects** (`tools/import_spinand.py`).
+  A chip is only taken when at least two of Linux, ufprog and xfel describe it the same way
+  and nothing about it needs a step the firmware lacks. None is confirmed by a real dump
+  yet. 25 of them run at 1.8 V and 9 can only be dumped raw. No reflash needed.
+- **OpenFlash Studio shows how well each chip is known**: confirmed by a dump, listed by N
+  projects, or from its datasheet. 192 more SPI NAND chips can be found but are held back,
+  each with its reason, including the common Winbond W25N parts (they need a firmware change).
+- **1.8 V chips need a confirmation before they are armed**, in the Studio and in `dump.py`.
+  Scripts must now pass `--allow-low-voltage` for them. This also applies to the 100 SPI NOR
+  chips below 3 V that were already in the database, but only when a profile is sent: a NOR
+  chip that the board recognises by itself (SFDP) is still used without a question.
+- **Raw-only chips are always dumped with ECC off**, even if the board had it switched on.
+- Searching the chip list by an alias now also works for SPI NOR parts.
 - Browser tests for OpenFlash Studio (`tests/test_web_ui.py`): real Chrome driven
   against a fake chip (`tests/fake_chip.py`). They run with `pytest`, and are skipped
   locally when Playwright or Chrome is not installed.

@@ -1,0 +1,8 @@
+# Shared by imported SPI NAND chips (tools/import_spinand.py).
+nand-raw:
+  ecc:
+    scheme: raw                 # status rule unknown: dump with ECC off
+    status2_reg: null
+  qe: {has: false}              # quad needs a vendor bit we have not recorded: read single
+  oob_layout:                   # regions not imported; marker where Linux looks for it
+    bbm: {offset: 0, length: 1, good: 0xFF, pages: [first]}

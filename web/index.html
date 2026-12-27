@@ -167,6 +167,7 @@
                     <th scope="col">Page / Spare</th>
                     <th scope="col">VCC</th>
                     <th scope="col">Status</th>
+                    <th scope="col">Evidence</th>
                     <th scope="col">Action</th>
                   </tr>
                 </thead>
@@ -224,6 +225,7 @@
                   <label class="check-inline"><input id="cfg-ecc" type="checkbox"><span>On-die ECC</span></label>
                   <label class="check-inline"><input id="cfg-verify" type="checkbox" checked><span>Double-read verify</span></label>
                 </div>
+                <p id="cfg-raw-only" class="hint span-2" hidden>ECC stays off for this chip: we don't know how it reports read errors, so it can only be dumped raw.</p>
                 <p id="cfg-dirty" class="hint span-2" role="status" hidden>Changed but not applied yet. Your next dump, range peek or heal will use these settings.</p>
                 <div class="actions span-2">
                   <button id="btn-apply-cfg" type="submit" disabled>Apply config</button>
@@ -673,7 +675,12 @@
     </div>
     <p id="chip-dlg-error" class="dlg-error" role="alert" hidden></p>
     <dl id="chip-dlg-dl" class="kv"></dl>
-    <div class="actions mt-md">
+    <div id="chip-dlg-volt" class="banner banner-warn mt-md" hidden>
+      <p><strong>This is a 1.8 V chip and the ESP32 drives 3.3 V, which can destroy it.</strong>
+      If it is wired straight to the ESP32, disconnect it now: reading its ID has already powered it.</p>
+      <label class="check-inline"><input id="chip-dlg-volt-ok" type="checkbox"><span>It is wired through a level shifter and has a 1.8 V supply</span></label>
+    </div>
+    <div id="chip-dlg-actions" class="actions mt-md">
       <button id="btn-dlg-use-offline" type="button" autofocus>Use profile offline</button>
       <button id="btn-dlg-stage-arm" class="primary" type="button" disabled>Stage &amp; arm on device ('P'/'A')</button>
     </div>

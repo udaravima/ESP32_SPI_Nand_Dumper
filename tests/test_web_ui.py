@@ -59,6 +59,9 @@ def page(browser, studio_url):
     pg = context.new_page()
     crashes = []
     pg.on("pageerror", lambda err: crashes.append(str(err)))
+    # Playwright only intercepts file pickers while someone listens, and does not wait
+    # for that to take effect: without this, a quick key press can beat it.
+    pg.on("filechooser", lambda _: None)
     pg.goto(studio_url)
     expect(pg.locator("#status")).to_contain_text("Companion Bridge")
     expect(pg.locator("#db-tbody tr").first).to_be_visible()
@@ -472,4 +475,118 @@ def test_changed_clock_is_used_by_heal(page, chip):
     page.select_option("#cfg-clock", "2000000")
     page.click("#btn-heal")
     expect(page.locator("#status")).to_contain_text("Heal complete: 1/1")
-    assert chip.dumps[-1] == {"cmd": "X", "pages": [17], "clock_hz": 2_000_000}
+    assert chip.dumps[-1] == {"cmd": "X", "pages": [17], "clock_hz": 2_000_000, "ecc": False}
+
+
+# ---- Chips that came from other projects ----
+
+def find_chip(page, query):
+    page.click("#tab-identify")
+    page.fill("#db-search", query)
+    return page.locator("#db-tbody tr")
+
+
+def test_unknown_imported_chip_is_matched_and_armed(page, chip):
+    chip.swap("MX35LF1GE4AB", STATE_UNKNOWN)
+    connect(page, chip)
+    page.click("#tab-identify")
+    page.click("#btn-auto-match")
+    expect(page.locator("#chip-dlg-title")).to_have_text("MX35LF1GE4AB")
+    page.click("#btn-dlg-stage-arm")
+    expect(page.locator("#status")).to_contain_text("Armed MX35LF1GE4AB")
+    expect(page.locator("#chip-name")).to_have_text("MX35LF1GE4AB")
+    range_peek(page)
+
+
+@pytest.mark.parametrize("name, evidence", [
+    ("MT29F2G01ABAGD", "Confirmed by a dump"),
+    ("MX35LF1GE4AB", "Listed by 3 projects"),
+    ("W25Q64JV-.M", "Listed by 1 project"),
+    ("DS35Q1GA", "From its datasheet"),
+])
+def test_catalog_says_how_well_each_chip_is_known(page, name, evidence):
+    expect(find_chip(page, name).first).to_contain_text(evidence)
+
+
+def test_dialog_names_the_projects_and_says_nobody_dumped_the_chip_yet(page):
+    find_chip(page, "MX35LF1GE4AB").get_by_role("button").click()
+    expect(page.locator("#chip-dlg-dl")).to_contain_text("Listed by 3 projects: Linux, ufprog, xfel")
+    expect(page.locator("#chip-dlg-dl")).to_contain_text("not confirmed by a real dump")
+
+
+@pytest.mark.parametrize("query", ["W25N01GV", "EF AA 21"])
+def test_held_back_chip_is_found_with_its_reason_but_cannot_be_armed(page, chip, query):
+    connect(page, chip)
+    row = find_chip(page, query).filter(has_text="W25N01GV")
+    expect(row).to_contain_text("Held back")
+    expect(row).to_contain_text("start-up step")
+    row.get_by_role("button").click()
+    expect(page.locator("#chip-dialog")).to_be_visible()
+    expect(page.locator("#btn-dlg-stage-arm")).to_be_hidden()
+    expect(page.locator("#btn-dlg-use-offline")).to_be_hidden()
+    page.keyboard.press("Escape")
+    # The buttons come back for the next, usable chip.
+    find_chip(page, "DS35Q1GA").get_by_role("button").click()
+    expect(page.locator("#btn-dlg-stage-arm")).to_be_enabled()
+
+
+def test_matching_a_held_back_chip_says_why_it_cannot_be_used(page, chip):
+    chip.fit_unlisted([0xEF, 0xAA, 0x21])
+    connect(page, chip)
+    page.click("#tab-identify")
+    page.click("#btn-auto-match")
+    expect(page.locator("#status")).to_contain_text("held back")
+    expect(page.locator("#db-tbody")).to_contain_text("W25N01GV")
+
+
+def test_low_voltage_chip_is_armed_only_after_a_second_confirmation(page, chip):
+    chip.swap("MX35UF1G14AC", STATE_UNKNOWN)
+    connect(page, chip)
+    find_chip(page, "MX35UF1G14AC").get_by_role("button").click()
+    expect(page.locator("#chip-dlg-volt")).to_contain_text("1.8 V")
+    expect(page.locator("#chip-dlg-volt")).to_contain_text("disconnect it now")
+    expect(page.locator("#btn-dlg-stage-arm")).to_be_disabled()
+    page.check("#chip-dlg-volt-ok")
+    page.click("#btn-dlg-stage-arm")
+    expect(page.locator("#status")).to_contain_text("Armed MX35UF1G14AC")
+
+
+def test_low_voltage_confirmation_is_asked_again_for_the_next_chip(page, chip):
+    connect(page, chip)
+    find_chip(page, "MX35UF1G14AC").get_by_role("button").click()
+    page.check("#chip-dlg-volt-ok")
+    page.keyboard.press("Escape")
+    find_chip(page, "DS35Q1GA").get_by_role("button").click()
+    expect(page.locator("#chip-dlg-volt")).to_be_hidden()
+    expect(page.locator("#btn-dlg-stage-arm")).to_be_enabled()
+    page.keyboard.press("Escape")
+    find_chip(page, "MX35UF1G14AC").get_by_role("button").click()
+    expect(page.locator("#chip-dlg-volt-ok")).not_to_be_checked()
+    expect(page.locator("#btn-dlg-stage-arm")).to_be_disabled()
+
+
+def test_raw_only_chip_is_dumped_with_ecc_off_even_if_the_board_had_it_on(page, chip):
+    chip.ecc = True
+    connect(page, chip)
+    page.click("#tab-dump")
+    expect(page.locator("#cfg-ecc")).to_be_checked()
+    arm(page, "GD5F1GQ4UExxH")
+    page.click("#tab-dump")
+    expect(page.locator("#cfg-ecc")).to_be_disabled()
+    expect(page.locator("#cfg-ecc")).not_to_be_checked()
+    expect(page.locator("#cfg-raw-only")).to_be_visible()
+    range_peek(page)
+    assert chip.dumps[-1]["ecc"] is False
+
+
+def test_ecc_can_be_chosen_again_after_a_raw_only_chip(page, chip):
+    connect(page, chip)
+    arm(page, "GD5F1GQ4UExxH")
+    page.click("#btn-connect")  # disconnect
+    chip.swap("MT29F2G01ABAGD")
+    connect(page, chip)
+    page.click("#tab-dump")
+    expect(page.locator("#cfg-raw-only")).to_be_hidden()
+    page.check("#cfg-ecc")
+    range_peek(page)
+    assert chip.dumps[-1]["ecc"] is True

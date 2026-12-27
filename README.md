@@ -19,14 +19,14 @@ Builds for **ESP32-classic**, **ESP32-S3 DevKitC**, and **ESP32-S3 Super Mini** 
 ## Features
 
 - **Multi-family read-only extraction** — **SPI NAND**, **SPI NOR** (366 chips from flashrom's tables + SFDP fallback), **I2C 24xx EEPROMs** (13 parts, shared-pin I2C inside the SOIC-8 clip), **SPI 25xx EEPROMs/FRAM** (16 parts), and host-tested **Microwire `93Cxx`** sequencer (`src/mw_seq.*`).
-- **Auto-detect + 397-chip database (`db/`)** — 397 validated chips (217 compiled resident into firmware; `dump.py` and `web/` push any non-resident profile via fail-closed `PRF` schema v2 blobs with echo verification). Includes **ONFI 1.0** parameter page discovery for SPI NAND and **JESD216 SFDP** for SPI NOR.
+- **Auto-detect + 454-chip database (`db/`)** — 454 validated chips (217 compiled resident into firmware; `dump.py` and `web/` push any non-resident profile via fail-closed `PRF` schema v2 blobs with echo verification). 57 of the 59 SPI NAND chips are imported from other open projects and **not yet confirmed by a real dump**; the Studio shows the evidence for each chip. Includes **ONFI 1.0** parameter page discovery for SPI NAND and **JESD216 SFDP** for SPI NOR.
 - **Session v5 binary protocol over USB-CDC or WiFi TCP** — supports `'I'` info, `'P'`/`'A'` two-phase profile push, `'G'` full dump, `'R'` surgical range read, `'X'` selective bad-page healing, `'C'` headless runtime config overrides, and mDNS advertisement (`esp-dumper.local`).
 - **Per-page CRC32 integrity + dual-core ping-pong pipe** — every page frame carries a CRC32 checked by the host (failures pinned in `<dump>.badpages.json` while preserving raw bytes). `dump_pipe_esp` overlaps SPI reads with transport writes across both ESP32 cores.
 - **Read-only `flashrom` `serprog` bridge** — `SERP` binary knock exposes a strictly read-only `serprog` SPI interface (write/erase/status-mutation opcodes return `S_NAK`).
 - **Auto-clock calibration (`[K]`)** — steps `1..40 MHz` verifying two reads per speed against a `1 MHz` baseline.
 - **ECC selectable per dump, default OFF/raw** — raw preserves literal stored bits + parity; ON runs on-die correction and reports uncorrectable pages. Quad (x4) self-tests against single (x1) with automatic fallback.
 - **OpenFlash Studio (`web/`)** — zero-install, zero-CDN 6-tab hardware workbench for Chrome/Edge (`NBIN` Session v5 over `navigator.serial`) and 100% offline `.bin` inspection:
-  1. Identify & 397-chip DB (`'P'`/`'A'` staging)
+  1. Identify & 454-chip DB (`'P'`/`'A'` staging)
   2. Dump & Heal (MB/s sparkline, O(1) hover page-health heatmap, `'X'` healing)
   3. Virtualized 256 MiB Hex/OOB/BBM Inspector & ECC stripper
   4. Verify, Diff & Majority-Vote Repair (2-plane aliasing gauge)
@@ -228,7 +228,7 @@ Add `db/chips/<part>.yml`, validate with `python3 tools/chipdb.py`, regenerate a
 
 ```bash
 pip install -r requirements-dev.txt
-python3 tools/chipdb.py                 # validate all 397 chips in db/
+python3 tools/chipdb.py                 # validate all 454 chips in db/
 python3 -m pytest -q                    # host tools, chip DB, parity checks (182 tests)
 node --test web/*.test.mjs              # OpenFlash Studio protocol & analysis tests (13 tests)
 pio test -e native                      # pure C logic, simulators & golden blobs (9 suites)

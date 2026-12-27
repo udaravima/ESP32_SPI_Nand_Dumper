@@ -79,6 +79,15 @@ A chip is imported only if all of these hold:
 5. ECC can be switched off, so a raw dump is possible.
 6. It needs no start-up step that our firmware lacks.
 7. Its voltage is known, and the voltage sources agree.
+8. No other chip with a different layout shares its ID.
+
+Two parts can carry the same name in one source (Linux calls both the 3.3 V and the 1.8 V
+Micron 1 Gb part `MT29F1G01ABAFD`). The importer then uses another known name for the
+second one, or adds its device ID, and `tools/chipdb.py` refuses a file that defines a
+name twice, because YAML would silently keep only the last one.
+
+Commits used: Linux `a79543c10b20`, ufprog `17adf9f43c16`, xfel `96788a00167f`, minipro
+`3e2f4911fa86`, IMSProg `83d142ede60b`.
 
 Result on today's data, out of 251 distinct chips (each counted once, first reason wins):
 
@@ -123,7 +132,7 @@ Toshiba and newer Winbond parts, but "data lost" on Winbond `JW` parts.
   schemes. A function that is not in the table is never guessed.
 - One new scheme is needed, `generic2_max` (0 clean, 1 fixed, 2 lost, 3 fixed at the
   limit). Schemes are data inside the profile, so this needs no firmware change.
-- 39 of the 58 get a real rule this way. The other 19 are **raw only**: their profile
+- 49 of the 58 get a real rule this way. The other 9 are **raw only**: their profile
   marks every status as uncorrectable, so ECC-on can never report a false clean read.
   The Studio disables the ECC switch for them and says why, and `dump.py --ecc on`
   refuses with the same reason.
@@ -219,7 +228,7 @@ so we assume they power up in normal mode. Both need a real chip to settle.
 
 ## 10. Order of work
 
-1. **Import:** tool, profiles, held-back list, catalog, evidence labels, ECC and voltage
+1. **Import (built, 2026-12-27):** tool, profiles, held-back list, catalog, evidence labels, ECC and voltage
    guards. Useful alone, in both the Studio and `dump.py`.
 2. **Add chip:** form, saving, arming, download and load.
 3. **Share:** issue link and a `.github` issue template.

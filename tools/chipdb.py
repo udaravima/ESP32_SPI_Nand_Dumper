@@ -25,6 +25,7 @@ import zlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_DIR = os.path.join(REPO, "db")
+HELD_BACK_PATH = os.path.join(DB_DIR, "review", "spi-nand.yml")
 
 SCHEMA_VER = 2                  # v2: family byte + SPI NOR address/dummy/QER tail
                                 # (+ EEPROM dev_addr bits in two former pad bytes)
@@ -40,6 +41,13 @@ OK, CORR, CORR_REFRESH, UNCOR = 0, 1, 2, 3
 SCHEMES = {
     # Generic 2-bit SR[5:4]: 00 ok, 01 corrected, 10 uncorrectable, 11 reserved.
     "generic2": (4, 0x3, {0: OK, 1: CORR, 2: UNCOR}),
+    # Same bits, but 11 = corrected at the chip's limit (GigaDevice GD5FxGQ4xE,
+    # Toshiba/Kioxia, Winbond KV, ...). On other parts 11 means data loss, so the
+    # vendor decides which of the two applies; never guess.
+    "generic2_max": (4, 0x3, {0: OK, 1: CORR, 2: UNCOR, 3: CORR_REFRESH}),
+    # Status rule unknown: every value reads as uncorrectable, so a dump with
+    # ECC on can never look clean by mistake. Dump these with ECC off.
+    "raw": (4, 0x3, {}),
     # Micron SR[6:4] (MT29F2G01 Table 9): 001 1-3 corrected, 010 uncorrectable,
     # 011 4-6 corrected (refresh might be needed), 101 7-8 corrected (refresh).
     "micron3": (4, 0x7, {0: OK, 1: CORR, 2: UNCOR, 3: CORR_REFRESH, 5: CORR_REFRESH}),
@@ -61,6 +69,7 @@ EEPROM_FAMILIES = ("i2c-eeprom", "spi-eeprom")   # no READ ID: picked by name
 ADDR4_MODES = {"none": 0, "native": 1, "enter": 2, "enter_wren": 3}
 QER_MAX = 6                     # JESD216 BFPT DWORD15 quad-enable requirement codes
 NOR_MAX_DUMMY = 32
+LOW_VCC_MV = 3000               # below this the ESP32's 3.3 V I/O can damage the chip
 BBM_PAGES = {"first": 0x1, "second": 0x2, "last": 0x4}
 PLANES = (1, 2, 4)
 
@@ -112,10 +121,20 @@ class AmbiguousId(ChipDBError):
 # ---- Load ---------------------------------------------------------------------
 def _load_dir(path):
     import yaml
+
+    class Loader(yaml.SafeLoader):
+        """SafeLoader that refuses a repeated key instead of keeping the last one."""
+        def construct_mapping(self, node, deep=False):
+            keys = [self.construct_object(k, deep=True) for k, _ in node.value]
+            for key in keys:
+                if keys.count(key) > 1:
+                    raise ChipDBError(f"{key}: defined twice in {os.path.basename(f)}")
+            return super().construct_mapping(node, deep)
+
     out = {}
     for f in sorted(glob.glob(os.path.join(path, "**", "*.yml"), recursive=True)):
         with open(f) as fh:
-            doc = yaml.safe_load(fh) or {}
+            doc = yaml.load(fh, Loader) or {}
         for name, body in doc.items():
             if name in out:
                 raise ChipDBError(f"{name}: defined twice (second in {os.path.basename(f)})")
@@ -129,6 +148,15 @@ def load_db(root=DB_DIR):
         "profiles": _load_dir(os.path.join(root, "profiles")),
         "chips": _load_dir(os.path.join(root, "chips")),
     }
+
+
+def load_held_back(path=HELD_BACK_PATH):
+    """Chips the importer would not trust: [{name, id, reason, aliases?, claims, source}]."""
+    import yaml
+    if not os.path.exists(path):
+        return []
+    with open(path) as fh:
+        return yaml.safe_load(fh) or []
 
 
 # ---- Resolve + flatten ----------------------------------------------------------
@@ -167,8 +195,32 @@ EEPROM_ONLY_ZERO = {"dev_addr_bits": 0, "dev_addr_shift": 0}
 EEPROM_MIN, EEPROM_MAX = 128, 512 << 10   # 24C01 .. M95M04
 
 
+def is_low_voltage(flat):
+    return flat["vcc_mv"] < LOW_VCC_MV
+
+
+def _projects_in(source):
+    """Older entries name no projects, but their source link shows where they came from."""
+    return [name for part, name in (("flashrom/flashrom", "flashrom"), ("torvalds/linux", "Linux"))
+            if part in source]
+
+
 def flatten(db, name):
-    """Resolve chip -> profile -> family into one flat dict (all LAYOUT fields)."""
+    """Resolve chip -> profile -> family into one flat dict (all LAYOUT fields).
+
+    Also carries what a person needs to judge the entry: `listed_by` (projects
+    that describe the chip the same way), `confirmed` (a note about a real dump,
+    or "") and `raw_only` (its ECC status rule is unknown)."""
+    flat = _flatten_family(db, name)
+    c = db["chips"][name]
+    flat["aliases"] = list(c.get("aliases") or [])
+    flat["listed_by"] = list(c.get("listed_by") or _projects_in(c.get("source") or ""))
+    flat["confirmed"] = c.get("confirmed") or ""
+    flat["raw_only"] = flat["ecc_scheme"] == "raw"
+    return flat
+
+
+def _flatten_family(db, name):
     chips = db["chips"]
     if name not in chips:
         raise ChipDBError(f"unknown chip '{name}'")
@@ -288,7 +340,6 @@ def _flatten_eeprom(name, c, fam, prof):
     return {
         "name": name, "family": c["family"], "profile": c["profile"],
         "resident": bool(c.get("resident", False)),
-        "aliases": list(c.get("aliases") or []),
         "id_mfr": 0, "id_dev": 0, "id_dev2": 0, "id_flags": 0,
         "page_size": unit, "spare_size": 0, "pages_per_block": ppb,
         "total_blocks": size // (unit * ppb) if unit else 0, "size_bytes": size,

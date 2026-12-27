@@ -154,6 +154,9 @@
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-label-light { display: inline; }
 
 *, *::before, *::after { box-sizing: border-box; }
+/* A class that sets `display` would otherwise win over the hidden attribute.
+   "until-found" is left alone: the browser needs that content's box. */
+[hidden]:not([hidden="until-found"]) { display: none !important; }
 
 body {
   margin: 0;
@@ -1077,9 +1080,6 @@ code { font-family: var(--mono); font-size: 0.9em; }
   font-size: 1.15rem;
   font-weight: 600;
   pointer-events: none;
-}
-.drop-overlay[hidden] {
-  display: none;
 }
 
 .tag {

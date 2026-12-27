@@ -61,6 +61,23 @@ Have a v3 `chips.yml` with your own chips? Convert it once:
 `python3 tools/chips_yml_to_db.py chips.yml --profile micron`, then fill in each
 new file's `datasheet`.
 
+## Refreshing the imported SPI NAND chips
+
+`db/chips/spi-nand/imported-*.yml` and `db/review/spi-nand.yml` are generated: do not edit
+them. To correct a chip, write it in its own file under `db/chips/`; that one wins.
+`tools/import_spinand.py` reads local checkouts of Linux, ufprog, xfel, minipro and
+IMSProg; the top of the file lists them and the folder names it expects.
+
+```bash
+python3 tools/import_spinand.py SOURCES --dry-run -v   # what would change, and why
+python3 tools/import_spinand.py SOURCES
+python3 tools/chipdb.py && python3 tools/gen_profiles.py && python3 tools/gen_profiles.py --golden && python3 tools/gen_web_catalog.py
+```
+
+Did you dump one of these chips and get a good result? Copy its entry to its own file and
+add `confirmed: "dumped on real hardware, <how you checked>"`. That is the most useful
+thing you can send us.
+
 ## Adding a SPI NOR chip
 
 Most SPI NOR chips are already in `db/chips/spi-nor/`, imported from

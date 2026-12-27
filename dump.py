@@ -655,6 +655,9 @@ def parse_args(argv=None):
     ap.add_argument("--chip", help="Push this chip's profile from db/ before dumping "
                     "(the device still checks it against the chip's ID). Remembered "
                     "for this ID in dump.config.json.")
+    ap.add_argument("--allow-low-voltage", dest="allow_low_voltage", action="store_true",
+                    help="Do not ask before using a chip that runs below 3 V. Only for a chip "
+                    "wired through a level shifter: the ESP32 drives 3.3 V.")
     ap.add_argument("--start-page", dest="start_page", type=int,
                     help="Range dump (session v4 'R'): starting page index.")
     ap.add_argument("--pages", type=int,
@@ -676,7 +679,48 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def prepare_profile(sock, chip, saved):
+def confirm_low_voltage(flat, allowed):
+    """Stop before arming a part that 3.3 V can destroy, unless its wiring is confirmed."""
+    print(f"[!] {flat['name']} is a {flat['vcc_mv'] / 1000:.1f} V chip and the ESP32 drives "
+          "3.3 V, which can destroy it.")
+    print("    If it is wired straight to the ESP32, disconnect it now: reading its ID has "
+          "already powered it.")
+    if allowed:
+        return
+    if not sys.stdin.isatty():
+        raise ValueError("Stopped, nothing was sent. If the chip is wired through a level "
+                         "shifter, run again with --allow-low-voltage.")
+    reply = input("    Is it wired through a level shifter, with a 1.8 V supply? [y/N] ")
+    if reply.strip().lower() not in ("y", "yes"):
+        raise ValueError("Stopped, nothing was sent.")
+
+
+def refuse_ecc_on_raw_only(name, ecc):
+    if ecc:
+        raise ValueError(f"{name} can only be dumped raw: we don't know how it reports read "
+                         "errors, so with ECC on nobody can tell good pages from bad ones. "
+                         "Leave out --ecc on.")
+
+
+def force_ecc_off(sock, name, info):
+    if (info.get("session_ver") or 1) < 5:
+        raise ValueError(f"{name} can only be dumped with ECC off, and this firmware is too "
+                         "old to be told so. Update the firmware first.")
+    configure_device(sock, ecc=False)
+    print(f"[*] ECC off: {name} can only be dumped raw.")
+
+
+def is_raw_only_name(name):
+    """Whether the profile the board already holds came from a raw-only database entry."""
+    from tools import chipdb
+    try:
+        db = chipdb.load_db()
+        return name in db["chips"] and chipdb.flatten(db, name)["raw_only"]
+    except (ImportError, chipdb.ChipDBError):
+        return False    # the firmware then reports every page as uncorrectable, not as clean
+
+
+def prepare_profile(sock, chip, saved, allow_low_voltage=False, ecc=None):
     """Run the pre-dump session. Returns the profile identity for the meta
     sidecar, or None for pre-v4 firmware. `saved` is dump.config.json; a chip
     picked by --chip or at the prompt is remembered there for this ID."""
@@ -715,13 +759,22 @@ def prepare_profile(sock, chip, saved):
                     print(f"    Hint: {h}. Name the part with --chip.")
             except chipdb.ChipDBError:
                 pass
+        if info["state"] == "pushed" and is_raw_only_name(info["name"]):
+            refuse_ecc_on_raw_only(info["name"], ecc)
+            force_ecc_off(sock, info["name"], info)
         return {"name": info["name"], "source": info["state"], "family": info["family"]}
 
+    if flat["raw_only"]:
+        refuse_ecc_on_raw_only(flat["name"], ecc)
+    if chipdb.is_low_voltage(flat):
+        confirm_low_voltage(flat, allow_low_voltage)
     blob = chipdb.pack_blob(flat)
     print(f"[*] Pushing profile {flat['name']} ({len(blob)} B, CRC "
           f"0x{struct.unpack('<I', blob[-4:])[0]:08X})...")
     push_and_arm(sock, flat, blob, info)
     print(f"[+] Device verified and armed {flat['name']}.")
+    if flat["raw_only"]:
+        force_ecc_off(sock, flat["name"], info)
     if remember:
         did = detected_id(info, flat["family"]) or (flat["id_mfr"], flat["id_dev"], flat["id_dev2"])
         saved["chips"] = dict(saved.get("chips") or {},
@@ -772,7 +825,8 @@ def main(argv=None):
 
     print("[+] Connected!")
     try:
-        profile = prepare_profile(sock, args.chip, saved)
+        profile = prepare_profile(sock, args.chip, saved, args.allow_low_voltage,
+                                  ecc=args.ecc == "on")
         want_cfg = any(v is not None for v in (args.clock, args.ecc, args.retries, args.batch)) \
             or args.quad or args.single or args.no_verify
         if want_cfg:

@@ -58,10 +58,30 @@ def _entry(flat):
             "good": int(flat["bbm_good"]),
             "pages": _bbm_pages_list(flat["bbm_pages"]),
         },
+        "listed_by": flat["listed_by"],
+        "confirmed": flat["confirmed"],
+        "raw_only": flat["raw_only"],
+        "low_voltage": chipdb.is_low_voltage(flat),
         "oob_free": _regions_list(flat["oob_free"], flat["oob_free_n"]),
         "oob_ecc": _regions_list(flat["oob_ecc"], flat["oob_ecc_n"]),
         "blob_hex": chipdb.pack_blob(flat).hex(),
     }
+
+
+def _held_back_entry(chip):
+    """A chip we know about but cannot vouch for: no blob, so nothing can arm it."""
+    return {
+        "name": chip["name"],
+        "id": list(chip["id"]),
+        "reason": chip["reason"],
+        "aliases": list(chip.get("aliases") or []),
+        "claims": chip["claims"],
+    }
+
+
+def _json_lines(items):
+    rows = ["    " + json.dumps(item, separators=(",", ":")) for item in items]
+    return [row + "," for row in rows[:-1]] + rows[-1:]
 
 
 def render_catalog(db):
@@ -74,12 +94,13 @@ def render_catalog(db):
         f'  "profile_size": {chipdb.STRUCT_SIZE},',
         f'  "count": {len(chips)},',
         '  "chips": [',
+        *_json_lines(chips),
+        "  ],",
+        '  "held_back": [',
+        *_json_lines(_held_back_entry(c) for c in chipdb.load_held_back()),
+        "  ]",
+        "}",
     ]
-    for i, chip in enumerate(chips):
-        suffix = "," if i + 1 < len(chips) else ""
-        lines.append("    " + json.dumps(chip, separators=(",", ":")) + suffix)
-    lines.append("  ]")
-    lines.append("}")
     return "\n".join(lines) + "\n"
 
 

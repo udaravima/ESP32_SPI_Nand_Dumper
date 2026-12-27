@@ -28,6 +28,20 @@ class TestWebCatalogParity(unittest.TestCase):
         for entry in data["chips"]:
             flat = flats[entry["name"]]
             self.assertEqual(entry["blob_hex"], chipdb.pack_blob(flat).hex())
+            for field in ("listed_by", "confirmed", "raw_only"):
+                self.assertEqual(entry[field], flat[field])
+            self.assertEqual(entry["low_voltage"], chipdb.is_low_voltage(flat))
+
+    def test_held_back_chips_are_in_the_catalog_but_never_as_usable_chips(self):
+        with open(CATALOG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        held = {c["name"]: c for c in data["held_back"]}
+        self.assertEqual(sorted(held), sorted(c["name"] for c in chipdb.load_held_back()))
+        self.assertIn("start-up step", held["W25N01GV"]["reason"])
+        self.assertEqual(held["W25N01GV"]["id"][:2], [0xEF, 0xAA])
+        for entry in held.values():
+            self.assertNotIn("blob_hex", entry)
+        self.assertFalse(set(held) & {c["name"] for c in data["chips"]})
 
 
 @unittest.skipUnless(shutil.which("node"), "node required for Python/JS parity tests")

@@ -34,10 +34,11 @@ class FakeChip:
     def __init__(self, name: str = "MT29F2G01ABAGD", blocks: int = 4):
         self.blocks = blocks
         self.clock_hz = 1_000_000
+        self.ecc = False
         self.bad_pages: set[int] = set()   # CRC is broken in dumps, fine in re-reads
         self.die_at: int | None = None     # drop the link before sending this page...
         self.healthy_dumps = 0             # ...once this many dumps have completed
-        self.dumps: list[dict] = []        # one entry per G/R/X, with the clock it ran at
+        self.dumps: list[dict] = []        # one entry per G/R/X, with the settings it ran at
         self.swap(name)
         self._srv = socket.create_server(("127.0.0.1", 0))
         self.port = self._srv.getsockname()[1]
@@ -47,6 +48,11 @@ class FakeChip:
         """Fit a different chip and power-cycle the board (forgets any armed profile)."""
         self.fitted = CATALOG[name]
         self.active, self.state = self.fitted, state
+
+    def fit_unlisted(self, ident: list[int]) -> None:
+        """Fit a chip the board does not know and the catalog cannot use."""
+        self.swap("MT29F2G01ABAGD", STATE_UNKNOWN)
+        self.fitted = {**self.fitted, "id": ident}
 
     def close(self) -> None:
         self._srv.close()
@@ -100,17 +106,21 @@ class FakeChip:
                 dump.INFO_V3_FMT, 5, 2, 8192, ident, self.state,
                 self.active["name"].encode(), b"\xff" * 3, 0, 0, 0xFF)))
         elif cmd == "C":
-            clock, *_rest, mask = struct.unpack(dump.CFG_FMT, rx(12))
-            if mask & 1:
+            clock, flags, *_rest, mask = struct.unpack(dump.CFG_FMT, rx(12))
+            if mask & dump.CFG_MASK_CLOCK:
                 self.clock_hz = clock
-            conn.sendall(_nrsp("C", struct.pack(dump.CFG_FMT, self.clock_hz, 4, 5, 4, 0, 0)))
+            if mask & dump.CFG_MASK_ECC:
+                self.ecc = bool(flags & dump.CFG_FLAG_ECC)
+            conn.sendall(_nrsp("C", struct.pack(
+                dump.CFG_FMT, self.clock_hz, dump.CFG_FLAG_VERIFY | self.ecc, 5, 4, 0, 0)))
         elif cmd == "P":
             blob = rx(138)
             self._pushed = next(c for c in CATALOG.values() if c["blob_hex"] == blob.hex())
             p = self._pushed
             conn.sendall(_nrsp("P", struct.pack(
                 dump.ECHO_V2_FMT, p["name"].encode(), p["page_size"], p["spare_size"],
-                p["pages_per_block"], p["total_blocks"], p["planes"], bytes(4), ident,
+                p["pages_per_block"], p["total_blocks"], p["planes"],
+                bytes([*p["id"], p["id_flags"]]), ident,
                 struct.unpack("<I", blob[-4:])[0], 0)))
         elif cmd == "A":
             rx(4)
@@ -125,7 +135,8 @@ class FakeChip:
             else:
                 (count,) = struct.unpack("<H", rx(2))
                 pages = struct.unpack(f"<{count}I", rx(4 * count))
-            self.dumps.append({"cmd": cmd, "pages": list(pages), "clock_hz": self.clock_hz})
+            self.dumps.append({"cmd": cmd, "pages": list(pages),
+                               "clock_hz": self.clock_hz, "ecc": self.ecc})
             dying = len(self.dumps) > self.healthy_dumps
             conn.sendall(self._header(len(pages)))
             for index in pages:

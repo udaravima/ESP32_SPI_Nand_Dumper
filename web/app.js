@@ -50,6 +50,7 @@ function appendDeviceLog({ ts, level, text }) {
 
 const state = {
   catalog: [],
+  heldBack: [],
   info: null,
   cfg: null,
   telemetry: {},
@@ -563,7 +564,7 @@ function updateConnectionUi() {
   $("btn-dump").disabled = binDis;
   $("btn-range").disabled = binDis;
   $("btn-heal").disabled = binDis || !hasBad;
-  $("btn-dlg-stage-arm").disabled = binDis || !state.dlgChip;
+  $("btn-dlg-stage-arm").disabled = binDis || !dialogChipIsReady();
   $("btn-uart-enter").disabled = menuDis;
   $("btn-uart-exit").disabled = !connected || !uart;
   $("uart-input").disabled = !uart;
@@ -779,6 +780,7 @@ async function loadCatalog() {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const json = await resp.json();
     state.catalog = json.chips || [];
+    state.heldBack = json.held_back || [];
     $("chipdb-count").textContent = `${state.catalog.length} validated chips (schema v${json.schema_ver}, ${json.profile_size}-byte flat profile)`;
     renderCatalogTable();
     updateChipSummaryUi();
@@ -792,7 +794,7 @@ function matchesChipSearch(chip, rawQuery) {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
   if (chip.name.toLowerCase().includes(q)) return true;
-  if (chip.profile.toLowerCase().includes(q)) return true;
+  if (chip.profile && chip.profile.toLowerCase().includes(q)) return true;
   if (chip.aliases && chip.aliases.some((a) => a.toLowerCase().includes(q))) return true;
   if (chip.id) {
     const hexSpaced = chip.id.map((b) => b.toString(16).padStart(2, "0")).join(" ");
@@ -801,6 +803,42 @@ function matchesChipSearch(chip, rawQuery) {
     if (hexSpaced.includes(q.replace(/0x/g, "")) || hexTight.includes(qClean)) return true;
   }
   return false;
+}
+
+// How well a chip is known, from strongest to weakest.
+function evidenceText(chip) {
+  if (chip.confirmed) return "Confirmed by a dump";
+  const n = chip.listed_by.length;
+  return n ? `Listed by ${n} project${n === 1 ? "" : "s"}` : "From its datasheet";
+}
+
+function evidenceDetail(chip) {
+  if (chip.confirmed) return `${evidenceText(chip)}: ${chip.confirmed}`;
+  const from = chip.listed_by.length ? `: ${chip.listed_by.join(", ")}` : "";
+  return `${evidenceText(chip)}${from}; not confirmed by a real dump`;
+}
+
+function inspectCell(open) {
+  const td = document.createElement("td");
+  const btn = makeEl("button", "btn-sm", "Inspect");
+  btn.type = "button";
+  btn.addEventListener("click", open);
+  td.appendChild(btn);
+  return td;
+}
+
+function heldBackRow(chip) {
+  const tr = document.createElement("tr");
+  tr.appendChild(makeEl("td", "mono", chip.name));
+  tr.appendChild(makeEl("td", null, "spi-nand"));
+  tr.appendChild(makeEl("td", "mono", fmtId(chip.id)));
+  for (let i = 0; i < 3; i++) tr.appendChild(makeEl("td", "mono", "—"));
+  const status = document.createElement("td");
+  status.appendChild(makeEl("span", "tag tag-warn", "Held back"));
+  tr.appendChild(status);
+  tr.appendChild(makeEl("td", null, chip.reason));
+  tr.appendChild(inspectCell(() => openHeldBackDialog(chip)));
+  return tr;
 }
 
 function renderCatalogTable() {
@@ -816,11 +854,16 @@ function renderCatalogTable() {
     return matchesChipSearch(c, query);
   });
 
-  $("chipdb-count").textContent = matches.length === state.catalog.length
+  const held = resOnly || (fam && fam !== "spi-nand")
+    ? [] : state.heldBack.filter((c) => matchesChipSearch(c, query));
+
+  $("chipdb-count").textContent = (matches.length === state.catalog.length
     ? `${state.catalog.length} chips in catalog`
-    : `${matches.length} of ${state.catalog.length} chips match`;
+    : `${matches.length} of ${state.catalog.length} chips match`)
+    + (held.length ? `, plus ${held.length} held back (known, but not usable yet)` : "");
 
   const shown = matches.slice(0, 200);
+  const shownHeld = held.slice(0, 200 - shown.length);
   const frag = document.createDocumentFragment();
   for (const chip of shown) {
     const tr = document.createElement("tr");
@@ -834,25 +877,24 @@ function renderCatalogTable() {
     const stTd = document.createElement("td");
     stTd.appendChild(makeEl("span", chip.resident ? "tag tag-ok" : "tag", chip.resident ? "Resident" : "Pushable"));
     tr.appendChild(stTd);
-
-    const actTd = document.createElement("td");
-    const btn = makeEl("button", "btn-sm", "Inspect");
-    btn.type = "button";
-    btn.addEventListener("click", () => openChipDialog(chip));
-    actTd.appendChild(btn);
-    tr.appendChild(actTd);
+    tr.appendChild(makeEl("td", null, evidenceText(chip)));
+    tr.appendChild(inspectCell(() => openChipDialog(chip)));
     frag.appendChild(tr);
   }
-  if (matches.length > shown.length) {
+  shownHeld.forEach((chip) => frag.appendChild(heldBackRow(chip)));
+
+  const total = matches.length + held.length;
+  const totalShown = shown.length + shownHeld.length;
+  if (total > totalShown) {
     const tr = document.createElement("tr");
-    const td = makeEl("td", "muted", `Showing first ${shown.length} of ${matches.length} matches. Narrow your search to see more.`);
-    td.colSpan = 8;
+    const td = makeEl("td", "muted", `Showing first ${totalShown} of ${total} matches. Narrow your search to see more.`);
+    td.colSpan = 9;
     tr.appendChild(td);
     frag.appendChild(tr);
-  } else if (matches.length === 0) {
+  } else if (total === 0) {
     const tr = document.createElement("tr");
     const td = makeEl("td", "muted", "No matching chips in catalog.");
-    td.colSpan = 8;
+    td.colSpan = 9;
     tr.appendChild(td);
     frag.appendChild(tr);
   }
@@ -863,33 +905,62 @@ $("db-search").addEventListener("input", renderCatalogTable);
 $("db-family").addEventListener("change", renderCatalogTable);
 $("db-resident").addEventListener("change", renderCatalogTable);
 
-function openChipDialog(chip) {
+// A low-voltage part also needs the person to confirm how it is wired.
+function dialogChipIsReady() {
+  const chip = state.dlgChip;
+  return Boolean(chip) && (!chip.low_voltage || $("chip-dlg-volt-ok").checked);
+}
+
+$("chip-dlg-volt-ok").addEventListener("change", updateConnectionUi);
+
+// `chip` is null for a held-back part, which has nothing to apply or arm.
+function showChipDialog(title, rows, chip) {
   state.dlgChip = chip;
   setDialogError("chip-dlg-error", "");
-  $("chip-dlg-title").textContent = chip.name;
+  $("chip-dlg-title").textContent = title;
   const dl = $("chip-dlg-dl");
   dl.textContent = "";
-  const rows = [
+  for (const [k, v] of rows) {
+    dl.appendChild(makeEl("dt", null, k));
+    dl.appendChild(makeEl("dd", "mono", v));
+  }
+  $("chip-dlg-actions").hidden = !chip;
+  $("chip-dlg-volt").hidden = !(chip && chip.low_voltage);
+  $("chip-dlg-volt-ok").checked = false;
+  updateConnectionUi();
+  chipDialog.showModal();
+}
+
+function openHeldBackDialog(chip) {
+  showChipDialog(chip.name, [
+    ["Status", "Held back: it cannot be sent to the board"],
+    ["Why", chip.reason],
+    ["JEDEC ID", fmtId(chip.id)],
+    ["Aliases", chip.aliases.length ? chip.aliases.join(", ") : "—"],
+    ...Object.entries(chip.claims).map(([project, g]) => [
+      `${project} says`,
+      `page ${g.page_size} B, spare ${g.spare_size} B, ${g.pages_per_block} pg/blk, ${g.total_blocks} blocks, ${g.planes} plane(s)`,
+    ]),
+  ], null);
+}
+
+function openChipDialog(chip) {
+  showChipDialog(chip.name, [
     ["Family", chip.family],
     ["Vendor profile", chip.profile],
     ["Status", chip.resident ? "Resident in firmware" : "Host-pushable PRF blob"],
+    ["Evidence", evidenceDetail(chip)],
     ["JEDEC ID", chip.id ? fmtId(chip.id) : "None (serial EEPROM)"],
     ["Aliases", chip.aliases && chip.aliases.length ? chip.aliases.join(", ") : "—"],
     ["Capacity", `${fmtBytes(chip.size_bytes)} (${chip.size_bytes.toLocaleString()} B)`],
     ["Geometry", `page ${chip.page_size} B, spare ${chip.spare_size} B, ${chip.pages_per_block} pg/blk, ${chip.total_blocks} blocks`],
     ["Planes / Read mode", `${chip.planes} plane(s) / ${chip.read_mode}`],
-    ["ECC scheme", chip.ecc_scheme],
+    ["ECC scheme", chip.raw_only ? "unknown, so raw dumps only (ECC off)" : chip.ecc_scheme],
     ["Supply (VCC)", `${chip.vcc_mv} mV`],
     ["BBM rule", chip.spare_size > 0 ? `spare+${chip.bbm.offset}, ${chip.bbm.length} B, good 0x${chip.bbm.good.toString(16).toUpperCase()}, pages: ${chip.bbm.pages.join(", ")}` : "n/a"],
     ["OOB free regions", chip.oob_free && chip.oob_free.length ? chip.oob_free.map(([o, l]) => `${o}+${l}`).join(", ") : "—"],
     ["OOB ECC regions", chip.oob_ecc && chip.oob_ecc.length ? chip.oob_ecc.map(([o, l]) => `${o}+${l}`).join(", ") : "—"],
-  ];
-  for (const [k, v] of rows) {
-    dl.appendChild(makeEl("dt", null, k));
-    dl.appendChild(makeEl("dd", "mono", v));
-  }
-  $("btn-dlg-stage-arm").disabled = !serial.capabilities.binarySession || serial.inUartBridge || state.hwBusy;
-  chipDialog.showModal();
+  ], chip);
 }
 
 $("btn-dlg-use-offline").addEventListener("click", async () => {
@@ -937,6 +1008,11 @@ $("btn-dlg-stage-arm").addEventListener("click", async () => {
   }
 });
 
+function findHeldBack(info) {
+  if (info.state !== "unknown" && info.family !== "spi-nand") return undefined;
+  return state.heldBack.find((c) => c.id.every((byte, i) => byte === info.id[i]));
+}
+
 $("btn-auto-match").addEventListener("click", () => {
   if (!state.info || !state.catalog.length) return;
   const info = state.info;
@@ -965,6 +1041,13 @@ $("btn-auto-match").addEventListener("click", () => {
     $("db-search").value = idStr;
     renderCatalogTable();
     setStatus(`${matches.length} catalog chips share ID ${idStr.toUpperCase()} — pick your exact part below.`);
+  } else if (findHeldBack(info)) {
+    const held = findHeldBack(info);
+    $("db-family").value = "";
+    $("db-resident").checked = false;
+    $("db-search").value = held.name;
+    renderCatalogTable();
+    setStatus(`This looks like ${held.name}, which is held back: ${held.reason}.`);
   } else {
     setStatus(`No exact catalog match for NAND ${fmtId(info.id)} / NOR ${fmtId(info.norId)}.`);
   }
@@ -1387,7 +1470,16 @@ function cfgIsDirty() {
   return Object.entries(cfgFromForm()).some(([key, value]) => state.cfg[key] !== value);
 }
 
+// Without a known ECC status rule, an ECC-on dump cannot tell good pages from bad ones.
+function enforceRawOnly() {
+  const rawOnly = Boolean(state.deviceProfile && state.deviceProfile.raw_only);
+  $("cfg-ecc").disabled = rawOnly;
+  if (rawOnly) $("cfg-ecc").checked = false;
+  $("cfg-raw-only").hidden = !rawOnly;
+}
+
 function updateCfgDirty() {
+  enforceRawOnly();
   $("cfg-dirty").hidden = !cfgIsDirty();
 }
 
