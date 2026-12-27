@@ -1,6 +1,7 @@
 // WebSerial session controller for OpenFlash Studio.
-// Keeps the USB-CDC port open across operations, handles NBIN Session v5
-// (I/C/P/A/G/R/X) plus Carrier v2.1 serial menu shortcuts (M/V/Q/K/U/S).
+// Keeps the USB-CDC port open across operations, handles self-healing NBIN
+// Session v5 knocks (I/C/P/A/G/R/X), WiFi provisioning, and Carrier v2.1
+// serial menu shortcuts (M/V/Q/K/U/S).
 
 import {
   FLAG_PAGECRC,
@@ -27,26 +28,47 @@ const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 
 export class SerialClient {
-  constructor() {
+  constructor({ onLog } = {}) {
     this.port = null;
     this.reader = null;
     this.writer = null;
     this.rxBuf = new Uint8Array(0);
     this.inUartBridge = false;
+    this.lastTelemetry = {};
     this._uartStop = false;
     this._uartLoop = null;
     this._busy = false;
+    this._onLog = typeof onLog === "function" ? onLog : null;
+  }
+
+  _log(level, text) {
+    if (this._onLog) {
+      this._onLog({
+        ts: new Date().toISOString().slice(11, 23),
+        level,
+        text: String(text),
+      });
+    }
   }
 
   get connected() {
-    return this.port !== null;
+    return this.port !== null || (this.reader !== null && this.writer !== null);
+  }
+
+  attachStreams(readable, writable) {
+    this.port = null;
+    this.reader = readable.getReader();
+    this.writer = writable.getWriter();
+    this.rxBuf = new Uint8Array(0);
+    this.inUartBridge = false;
+    this._busy = false;
   }
 
   async connect(baudRate = 921600) {
     if (!("serial" in navigator)) {
       throw new Error("WebSerial is unavailable in this browser");
     }
-    if (this.port) await this.disconnect();
+    if (this.connected) await this.disconnect();
     const port = await navigator.serial.requestPort();
     await port.open({ baudRate });
     this.port = port;
@@ -54,6 +76,7 @@ export class SerialClient {
     this.writer = port.writable.getWriter();
     this.rxBuf = new Uint8Array(0);
     this.inUartBridge = false;
+    this._log("info", `Opened USB-Serial port @ ${baudRate} baud.`);
   }
 
   async disconnect() {
@@ -72,6 +95,7 @@ export class SerialClient {
     this.rxBuf = new Uint8Array(0);
     this.inUartBridge = false;
     this._busy = false;
+    this._log("info", "Disconnected USB-Serial port.");
   }
 
   _appendRx(chunk) {
@@ -219,10 +243,81 @@ export class SerialClient {
     return parseHeader(hdr);
   }
 
+  // Self-healing knock: handles instant NOK! (loop or new menu firmware),
+  // wedged NRSP session (sends PEXIT00 and retries), and older firmware paused
+  // at `Select> ` (exits via S\n, waits for `Waiting for client`, and retries).
   async knockNbin(timeoutMs = 4000) {
+    const nok = ENC.encode("NOK!");
+    const nbin = ENC.encode("NBIN");
+    const nrsp = RESP_MAGIC;
+    const selectTok = ENC.encode("Select> ");
+
     this.rxBuf = new Uint8Array(0);
-    await this.writeBytes(ENC.encode("NBIN"));
-    await this.readUntilSentinel(ENC.encode("NOK!"), 4096, timeoutMs);
+    this._log("tx", "NBIN");
+    await this.writeBytes(nbin);
+
+    const probeDeadline = Date.now() + 1500;
+    let outcome = "timeout";
+    while (true) {
+      if (findSubseq(this.rxBuf, nok) >= 0) {
+        const idx = findSubseq(this.rxBuf, nok);
+        this.rxBuf = this.rxBuf.subarray(idx + nok.length);
+        this._log("rx", "NOK!");
+        return;
+      }
+      if (findSubseq(this.rxBuf, nrsp) >= 0) {
+        outcome = "nrsp";
+        break;
+      }
+      if (findSubseq(this.rxBuf, selectTok) >= 0 || findSubseq(this.rxBuf, nbin) >= 0) {
+        outcome = "menu";
+        break;
+      }
+      const left = probeDeadline - Date.now();
+      if (left <= 0) break;
+      try {
+        await this._pull(Math.min(left, 400));
+      } catch {
+        break;
+      }
+    }
+
+    if (outcome === "nrsp") {
+      this._log("warn", "Detected open binary session (NRSP); sending PEXIT00 to reset.");
+      await this.closeBinarySession();
+      this.rxBuf = new Uint8Array(0);
+      await this.writeBytes(nbin);
+      await this.readUntilSentinel(nok, 4096, timeoutMs);
+      this._log("rx", "NOK! (recovered from open session)");
+      return;
+    }
+
+    // Either older firmware is parked inside config_menu() or WiFi was still busy.
+    this._log("warn", outcome === "menu"
+      ? "Board is parked in config_menu(); sending 'S' to enter serve loop."
+      : "No immediate NOK!; waking menu / waiting for serve loop.");
+    this.rxBuf = new Uint8Array(0);
+    await this.writeBytes(ENC.encode("\r\n"));
+    const menuText = await this.readTextUntil("Select> ", 1800);
+    if (menuText) {
+      this._log("rx", menuText.trim().slice(-600));
+      const parsed = parseTelemetryText(menuText);
+      if (Object.keys(parsed).length) {
+        this.lastTelemetry = { ...this.lastTelemetry, ...parsed };
+      }
+    }
+    if (menuText.includes("Select> ")) {
+      await this.writeBytes(ENC.encode("S\n"));
+      this._log("info", "Waiting for board to finish startup / WiFi check (up to 35 s)...");
+      const readyText = await this.readTextUntil("Waiting for client", 35000);
+      if (readyText) this._log("rx", readyText.trim().slice(-600));
+    }
+
+    this.rxBuf = new Uint8Array(0);
+    this._log("tx", "NBIN (retry)");
+    await this.writeBytes(nbin);
+    await this.readUntilSentinel(nok, 4096, timeoutMs);
+    this._log("rx", "NOK! (recovered from menu)");
   }
 
   async closeBinarySession() {
@@ -253,6 +348,7 @@ export class SerialClient {
         const infoResp = await this._readNrsp();
         if (infoResp.status !== 0) throw new Error(`INFO failed: ${infoResp.errorName}`);
         const info = parseInfo(infoResp.payload);
+        this._log("info", `INFO: ${info.family} "${info.name || "unknown"}" (session v${info.sessionVer}, state=${info.state})`);
         let cfg = null;
         if (info.sessionVer >= 5) {
           await this.writeBytes(packCfgRequest());
@@ -273,7 +369,9 @@ export class SerialClient {
         await this.writeBytes(packCfgRequest(opts));
         const resp = await this._readNrsp();
         if (resp.status !== 0) throw new Error(`Config refused: ${resp.errorName}`);
-        return parseCfgReply(resp.payload);
+        const cfg = parseCfgReply(resp.payload);
+        this._log("info", `CFG: ${(cfg.clockHz / 1e6).toFixed(1)} MHz, ${cfg.quad ? "quad" : "single"}, ECC=${cfg.eccOn ? "on" : "off"}, verify=${cfg.verify ? "on" : "off"}`);
+        return cfg;
       } finally {
         await this.closeBinarySession();
       }
@@ -299,6 +397,7 @@ export class SerialClient {
         if (armResp.status !== 0) {
           throw new Error(`ARM rejected: ${armResp.errorName}`);
         }
+        this._log("info", `Armed profile "${echo.name}" (${echo.pageSize} B page, ${echo.totalBlocks} blocks).`);
         return echo;
       } finally {
         await this.closeBinarySession();
@@ -393,17 +492,80 @@ export class SerialClient {
       this.rxBuf = new Uint8Array(0);
       await this.writeBytes(ENC.encode("M\n"));
       const menuText = await this.readTextUntil("Select> ", 4000);
+      if (menuText) this._log("rx", menuText.trim().slice(-800));
       let telemetry = parseTelemetryText(menuText);
       let cmdText = "";
       if (cmdChar) {
+        this._log("tx", cmdChar);
         await this.writeBytes(ENC.encode(`${cmdChar}\n`));
         cmdText = await this.readTextUntil("Select> ", timeoutMs);
+        if (cmdText) this._log("rx", cmdText.trim().slice(-800));
         telemetry = { ...telemetry, ...parseTelemetryText(cmdText) };
       }
+      this.lastTelemetry = { ...this.lastTelemetry, ...telemetry };
       await this.writeBytes(ENC.encode("S\n"));
-      await this.readTextUntil("Waiting for client", 4000);
+      await this.readTextUntil("Waiting for client", 8000);
       this.rxBuf = new Uint8Array(0);
       return { menuText, cmdText, telemetry };
+    });
+  }
+
+  async sendRawMenuCommand(cmdText, timeoutMs = 4000) {
+    return this._withLock(async () => {
+      this.rxBuf = new Uint8Array(0);
+      await this.writeBytes(ENC.encode("M\n"));
+      await this.readTextUntil("Select> ", 4000);
+      this._log("tx", cmdText);
+      await this.writeBytes(ENC.encode(`${cmdText}\n`));
+      const reply = await this.readTextUntil("Select> ", timeoutMs);
+      if (reply) this._log("rx", reply.trim().slice(-1200));
+      const telemetry = parseTelemetryText(reply);
+      if (Object.keys(telemetry).length) {
+        this.lastTelemetry = { ...this.lastTelemetry, ...telemetry };
+      }
+      await this.writeBytes(ENC.encode("S\n"));
+      await this.readTextUntil("Waiting for client", 8000);
+      this.rxBuf = new Uint8Array(0);
+      return { reply, telemetry };
+    });
+  }
+
+  async configureWifi({ ssid, password, port } = {}) {
+    return this._withLock(async () => {
+      this.rxBuf = new Uint8Array(0);
+      await this.writeBytes(ENC.encode("M\n"));
+      await this.readTextUntil("Select> ", 4000);
+      if (ssid !== undefined) {
+        this._log("tx", `[1] SSID = ${ssid || "(empty)"}`);
+        await this.writeBytes(ENC.encode("1\n"));
+        await this.readTextUntil(/SSID|:/, 2500);
+        await this.writeBytes(ENC.encode(`${ssid}\n`));
+        await this.readTextUntil("Select> ", 4000);
+      }
+      if (password !== undefined) {
+        this._log("tx", `[2] Password updated`);
+        await this.writeBytes(ENC.encode("2\n"));
+        await this.readTextUntil(/Password|:/, 2500);
+        await this.writeBytes(ENC.encode(`${password}\n`));
+        await this.readTextUntil("Select> ", 4000);
+      }
+      if (port !== undefined && String(port).trim() !== "") {
+        this._log("tx", `[3] TCP Port = ${port}`);
+        await this.writeBytes(ENC.encode("3\n"));
+        await this.readTextUntil(/Port|:/, 2500);
+        await this.writeBytes(ENC.encode(`${port}\n`));
+        await this.readTextUntil("Select> ", 4000);
+      }
+      await this.writeBytes(ENC.encode("S\n"));
+      const text = await this.readTextUntil("Waiting for client", 35000);
+      if (text) this._log("rx", text.trim().slice(-1000));
+      const ipMatch = text.match(/Connected!\s+IP:\s*([\d.]+)/);
+      const telemetry = parseTelemetryText(text);
+      if (Object.keys(telemetry).length) {
+        this.lastTelemetry = { ...this.lastTelemetry, ...telemetry };
+      }
+      this.rxBuf = new Uint8Array(0);
+      return { text, ip: ipMatch ? ipMatch[1] : null, telemetry };
     });
   }
 
@@ -418,10 +580,9 @@ export class SerialClient {
       await this.writeBytes(ENC.encode("U\n"));
       const banner = await this.readTextUntil(/UART bridge|Unknown option|Select> /, 4000);
       if (!banner.includes("UART bridge")) {
-        // Non-carrier firmware does not expose [U]; exit menu cleanly back to loop().
         if (banner.includes("Select> ")) {
           await this.writeBytes(ENC.encode("S\n"));
-          await this.readTextUntil("Waiting for client", 4000);
+          await this.readTextUntil("Waiting for client", 8000);
         }
         throw new Error("Target UART bridge ('[U]') is not supported on this board/firmware");
       }
@@ -487,7 +648,7 @@ export class SerialClient {
       }
       if (exitText.includes("Select> ")) {
         await this.writeBytes(ENC.encode("S\n"));
-        await this.readTextUntil("Waiting for client", 4000);
+        await this.readTextUntil("Waiting for client", 8000);
       }
     } finally {
       this._uartExitWaiter = null;

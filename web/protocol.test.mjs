@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SerialClient } from "./serial_client.js";
 import {
   ECHO_SIZE,
   FLAG_PAGECRC,
@@ -240,5 +241,84 @@ test("chips_catalog.json blobs validate byte-for-byte for golden parts", () => {
     const req = packPushRequest(blob);
     assert.equal(req[0], 0x50);
     assert.equal(req.length, 1 + PROFILE_BLOB_SIZE);
+  }
+});
+
+function createMockSerial(onWrite) {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  let rxCtrl = null;
+  const readable = new ReadableStream({
+    start(controller) { rxCtrl = controller; },
+  });
+  const written = [];
+  const push = (bytes) => {
+    const u8 = typeof bytes === "string" ? enc.encode(bytes) : bytes;
+    rxCtrl.enqueue(u8);
+  };
+  const writable = new WritableStream({
+    write(chunk) {
+      written.push(dec.decode(chunk));
+      onWrite(chunk, push, dec.decode(chunk));
+    },
+  });
+  const client = new SerialClient();
+  client.attachStreams(readable, writable);
+  return { client, written, push };
+}
+
+test("SerialClient.knockNbin handles instant NOK!, NRSP recovery, and Select> menu recovery", async () => {
+  // 1) Fast path: instant NOK!
+  {
+    const { client, written } = createMockSerial((_raw, push, text) => {
+      if (text === "NBIN") push("NOK!");
+    });
+    await client.knockNbin(1000);
+    assert.deepEqual(written, ["NBIN"]);
+    await client.disconnect();
+  }
+
+  // 2) Already inside serve_session() replying NRSP
+  {
+    let step = 0;
+    const { client, written } = createMockSerial((raw, push, text) => {
+      if (text === "NBIN" && step === 0) {
+        step = 1;
+        push(encodeNrsp("N", 14, new Uint8Array(0)));
+      } else if (raw[0] === 0x50 && step === 1) { // PEXIT00
+        step = 2;
+        push(encodeNrsp("P", 1, new Uint8Array(0)));
+      } else if (text === "NBIN" && step === 2) {
+        push("NOK!");
+      }
+    });
+    await client.knockNbin(1000);
+    assert.equal(written.length, 3);
+    assert.equal(written[0], "NBIN");
+    assert.equal(written[1], "PEXIT00");
+    assert.equal(written[2], "NBIN");
+    await client.disconnect();
+  }
+
+  // 3) Parked in v4.0.0-rc.3 config_menu() echoing NBIN
+  {
+    let exitedMenu = false;
+    const { client, written } = createMockSerial((_raw, push, text) => {
+      if (text === "NBIN" && !exitedMenu) {
+        push("NBIN");
+      } else if (text === "\r\n") {
+        push("  Target rail: 964 mV (FAULT) | Interlock: RO  ([V] power-cycle)\n  Select> ");
+      } else if (text === "S\n") {
+        exitedMenu = true;
+        push("[*] Waiting for client (run dump.py)...\r\n");
+      } else if (text === "NBIN" && exitedMenu) {
+        push("NOK!");
+      }
+    });
+    await client.knockNbin(1000);
+    assert.equal(client.lastTelemetry.vtgtMv, 964);
+    assert.equal(client.lastTelemetry.railName, "FAULT");
+    assert.equal(written.includes("S\n"), true);
+    await client.disconnect();
   }
 });

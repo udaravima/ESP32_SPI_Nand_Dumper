@@ -7,7 +7,9 @@ import {
 import {
   carveSlice,
   computeTriage,
+  extractStrings,
   findPattern,
+  generateDemoDump,
   markerPages,
   parseSearchBytes,
   repairDumps,
@@ -22,7 +24,26 @@ const $ = (id) => document.getElementById(id);
 const UART_MAX_CHARS = 500_000;
 const MAX_REPAIR_SLOTS = 5;
 
-const serial = new SerialClient();
+const DEVICE_LOG_MAX = 200;
+const deviceLogLines = [];
+
+function appendDeviceLog({ ts, level, text }) {
+  const tag = (level || "info").toUpperCase();
+  deviceLogLines.push(`[${ts}] [${tag}] ${text}`);
+  if (deviceLogLines.length > DEVICE_LOG_MAX) {
+    deviceLogLines.splice(0, deviceLogLines.length - DEVICE_LOG_MAX);
+  }
+  const code = $("device-log-code");
+  if (code) {
+    code.textContent = deviceLogLines.join("\n");
+    const pre = code.parentElement;
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  }
+  const badge = $("device-log-badge");
+  if (badge) badge.textContent = String(deviceLogLines.length);
+}
+
+const serial = new SerialClient({ onLog: appendDeviceLog });
 const state = {
   catalog: [],
   info: null,
@@ -35,6 +56,8 @@ const state = {
   repairResult: null,  // output of repairDumps
   speedSamples: [],
   searchCursor: 0,
+  selectedOffset: 0,
+  bookmarks: [],       // [{ offset, label }]
   dlgChip: null,
   heatmapGrid: null,
   uartText: "",
@@ -232,8 +255,10 @@ function setupDialog(dlg) {
 }
 const chipDialog = $("chip-dialog");
 const carveDialog = $("carve-dialog");
+const wifiDialog = $("wifi-dialog");
 setupDialog(chipDialog);
 setupDialog(carveDialog);
+setupDialog(wifiDialog);
 
 // ---- Hex Viewer ----
 const hexView = createHexView($("hex-container"), {
@@ -243,6 +268,7 @@ const hexView = createHexView($("hex-container"), {
 function updateByteDecode(off, val) {
   const d = state.dump ? state.dump.data : null;
   if (!d || off < 0 || off >= d.length) return;
+  state.selectedOffset = off;
   const g = activeGeom();
   $("dec-off").textContent = `${fmtHexOff(off)} (${off.toLocaleString()})`;
   if (g.pageSize > 0) {
@@ -316,6 +342,8 @@ function updateConnectionUi() {
   }
 
   $("btn-connect").textContent = connected ? "Disconnect" : "Connect USB-Serial";
+  $("btn-wifi-setup").disabled = !connected || uart;
+  $("btn-log-refresh-menu").disabled = !connected || uart;
   $("btn-power-cycle").disabled = !connected || uart;
   $("btn-mute").disabled = !connected || uart;
   $("btn-refresh-tel").disabled = !connected || uart;
@@ -332,6 +360,69 @@ function updateConnectionUi() {
   $("uart-eol").disabled = !uart;
   $("btn-uart-send").disabled = !uart;
   $("btn-uart-ctrlc").disabled = !uart;
+  $("btn-bm-add").disabled = !hasDump;
+  $("btn-bm-export").disabled = state.bookmarks.length === 0;
+  $("btn-extract-strings").disabled = !hasDump;
+}
+
+function renderBusDiagnostics() {
+  const grid = $("diag-i2c-grid");
+  if (!grid) return;
+  grid.textContent = "";
+  const info = state.info;
+  const tel = state.telemetry;
+  const mask = info && info.i2cAckMask != null ? info.i2cAckMask : 0;
+
+  for (let i = 0; i < 8; i++) {
+    const addr = 0x50 + i;
+    const ack = Boolean(info) && Boolean((mask >> i) & 1);
+    const cell = makeEl("div", ack ? "i2c-cell ack" : "i2c-cell", `0x${addr.toString(16).toUpperCase()}`);
+    cell.title = ack ? `Device ACK at 0x${addr.toString(16).toUpperCase()}` : "No ACK";
+    grid.appendChild(cell);
+  }
+
+  if (!info) {
+    $("diag-spi-sr").textContent = "—";
+    $("diag-max-page").textContent = "—";
+    $("diag-status-tag").textContent = "Idle";
+    $("diag-status-tag").className = "tag";
+    $("diag-sanity").textContent = "Connect a board to run live bus diagnostics.";
+    return;
+  }
+
+  const sr = info.spiEeStatus != null ? info.spiEeStatus : 0xff;
+  $("diag-spi-sr").textContent = `0x${sr.toString(16).toUpperCase().padStart(2, "0")}${sr === 0xff ? " (idle/empty)" : ""}`;
+  $("diag-max-page").textContent = info.maxPage ? `${info.maxPage} B` : "—";
+
+  const idFlatFF = info.id && info.id.every((b) => b === 0xff);
+  const idFlat00 = info.id && info.id.every((b) => b === 0x00);
+  const notes = [];
+  let level = "tag-ok";
+  let label = "Ready";
+
+  if (idFlat00) {
+    notes.push("SPI reads all 0x00 — MISO may be shorted low or target chip unpowered.");
+    level = "tag-warn";
+    label = "Check MISO";
+  } else if (idFlatFF && mask === 0 && sr === 0xff) {
+    notes.push("Clean empty bus (0xFF) — ready to attach a chip or clip.");
+  } else if (idFlatFF && mask === 0 && sr === 0x00) {
+    notes.push("SPI RDSR returned 0x00 with no chip ID — check MISO pull-up / flash latest firmware.");
+    level = "tag-warn";
+    label = "RDSR 0x00";
+  } else if (mask !== 0) {
+    notes.push(`I2C EEPROM answered (mask 0x${mask.toString(16).toUpperCase().padStart(2, "0")}). Pick the matching 24xx part.`);
+  } else {
+    notes.push(`Detected ${info.family} (${info.name || info.state}).`);
+  }
+
+  if (tel.railName && /FAULT|OFF/i.test(tel.railName)) {
+    notes.push(`Carrier rail reports ${tel.vtgtMv ?? "?"} mV (${tel.railName}) — normal on a bare Super Mini with no Carrier v2.1 PCB attached.`);
+  }
+
+  $("diag-status-tag").textContent = label;
+  $("diag-status-tag").className = `tag ${level}`;
+  $("diag-sanity").textContent = notes.join(" ");
 }
 
 function updateTelemetryUi(tel = {}) {
@@ -411,6 +502,7 @@ function updateChipSummaryUi() {
 
   $("btn-auto-match").disabled = !info || !state.catalog.length;
   updateHexGeomBar();
+  renderBusDiagnostics();
 }
 
 function updateHexGeomBar() {
@@ -680,7 +772,72 @@ async function refreshAllViewsForDump() {
   $("btn-dl-triage").disabled = false;
 
   renderSignaturesTable(triage.signatures);
+  renderStringsTable();
   drawEntropyMap();
+}
+
+function renderStringsTable() {
+  const tbody = $("strings-tbody");
+  const countEl = $("strings-count");
+  if (!tbody || !countEl) return;
+  tbody.textContent = "";
+  if (!state.dump) {
+    countEl.textContent = "Load a dump to scan printable ASCII strings.";
+    return;
+  }
+  const minLen = Number($("strings-minlen").value) || 6;
+  const filter = $("strings-filter").value || "";
+  const { totalMatches, items } = extractStrings(state.dump.data, { minLen, maxResults: 250, filter });
+  countEl.textContent = totalMatches > items.length
+    ? `Showing first ${items.length} of ${totalMatches.toLocaleString()} strings (min len ${minLen}).`
+    : `${totalMatches.toLocaleString()} string(s) found (min len ${minLen}).`;
+  if (!items.length) {
+    const tr = document.createElement("tr");
+    const td = makeEl("td", "muted", "No matching strings found.");
+    td.colSpan = 3;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of items) {
+    const tr = document.createElement("tr");
+    tr.appendChild(makeEl("td", "mono", fmtHexOff(item.offset)));
+    tr.appendChild(makeEl("td", "mono break-all", item.text.length > 140 ? item.text.slice(0, 140) + "…" : item.text));
+    const act = document.createElement("td");
+    const btn = makeEl("button", "btn-sm", "Hex");
+    btn.type = "button";
+    btn.addEventListener("click", () => jumpToHexOffset(item.offset));
+    act.appendChild(btn);
+    tr.appendChild(act);
+    frag.appendChild(tr);
+  }
+  tbody.appendChild(frag);
+}
+
+function renderBookmarks() {
+  const list = $("bm-list");
+  if (!list) return;
+  list.textContent = "";
+  for (let i = 0; i < state.bookmarks.length; i++) {
+    const bm = state.bookmarks[i];
+    const chip = makeEl("span", "bm-chip");
+    const jump = makeEl("button", "mono", `${fmtHexOff(bm.offset)} ${bm.label}`);
+    jump.type = "button";
+    jump.addEventListener("click", () => jumpToHexOffset(bm.offset));
+    const del = makeEl("button", "bm-del", "×");
+    del.type = "button";
+    del.setAttribute("aria-label", `Remove bookmark ${bm.label}`);
+    del.addEventListener("click", () => {
+      state.bookmarks.splice(i, 1);
+      renderBookmarks();
+      updateConnectionUi();
+    });
+    chip.appendChild(jump);
+    chip.appendChild(del);
+    list.appendChild(chip);
+  }
+  $("btn-bm-export").disabled = state.bookmarks.length === 0;
 }
 
 function renderSignaturesTable(sigs) {
@@ -758,12 +915,9 @@ async function parseUploadedBatch(fileList) {
   return { parsedBins, jsonMap };
 }
 
-$("btn-load-file").addEventListener("click", () => $("file-quick-input").click());
-$("file-quick-input").addEventListener("change", async (e) => {
-  const files = e.target.files;
+async function loadFilesBatch(files) {
   if (!files || !files.length) return;
   const { parsedBins, jsonMap } = await parseUploadedBatch(files);
-  e.target.value = "";
   if (parsedBins.length) {
     const primary = parsedBins[0];
     // If sidecar names a catalog profile, adopt its BBM metadata automatically
@@ -799,6 +953,27 @@ $("file-quick-input").addEventListener("change", async (e) => {
     await refreshAllViewsForDump();
     setStatus("Applied sidecar metadata to active dump.");
   }
+}
+
+$("btn-load-file").addEventListener("click", () => $("file-quick-input").click());
+$("file-quick-input").addEventListener("change", async (e) => {
+  const files = e.target.files;
+  e.target.value = "";
+  await loadFilesBatch(files);
+});
+
+$("btn-load-demo").addEventListener("click", async () => {
+  const demo = generateDemoDump();
+  state.activeProfile = null;
+  state.bookmarks = [
+    { offset: 0, label: "uImage" },
+    { offset: 16 * 2176, label: "SquashFS" },
+    { offset: 64 * 2176, label: "UBI# (BBM)" },
+  ];
+  await setActiveDump(demo);
+  renderBookmarks();
+  updateChipSummaryUi();
+  setStatus(`Loaded synthetic demo dump (${fmtBytes(demo.data.length)}, 2 bad CRC pages, 4 signatures, 1 factory BBM).`);
 });
 
 // ---- WebSerial Actions ----
@@ -828,10 +1003,14 @@ async function refreshDeviceInfoAndTelemetry() {
   const { info, cfg } = await serial.identify();
   state.info = info;
   if (cfg) applyCfgToForm(cfg);
+  if (serial.lastTelemetry && Object.keys(serial.lastTelemetry).length) {
+    updateTelemetryUi(serial.lastTelemetry);
+  }
   updateChipSummaryUi();
   try {
     const { telemetry } = await serial.runMenuCommand(null, 2500);
     updateTelemetryUi(telemetry);
+    renderBusDiagnostics();
   } catch {
     // Non-carrier boards or older firmware still work cleanly without menu telemetry.
   }
@@ -840,12 +1019,14 @@ async function refreshDeviceInfoAndTelemetry() {
 $("btn-connect").addEventListener("click", async () => {
   if (serial.connected) {
     await serial.disconnect();
+    state.info = null;
+    updateChipSummaryUi();
     updateConnectionUi();
     setStatus("Disconnected from USB-Serial.");
     return;
   }
   try {
-    setStatus("Opening USB-Serial port at 921600 baud...");
+    setStatus("Opening USB-Serial port at 921600 baud (auto-recovering menu/session if needed)...");
     await serial.connect(921600);
     updateConnectionUi();
     await refreshDeviceInfoAndTelemetry();
@@ -853,9 +1034,82 @@ $("btn-connect").addEventListener("click", async () => {
   } catch (err) {
     await serial.disconnect();
     updateConnectionUi();
-    setStatus(`Connection failed: ${err.message}`);
+    $("device-console-drawer").open = true;
+    appendDeviceLog({ ts: new Date().toISOString().slice(11, 23), level: "error", text: err.message });
+    setStatus(`Connection failed: ${err.message} (see Device console log below)`);
   }
 });
+
+$("btn-wifi-setup").addEventListener("click", () => {
+  wifiDialog.showModal();
+});
+$("wifi-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!serial.connected) return;
+  const ssid = $("wifi-ssid").value;
+  const pass = $("wifi-pass").value;
+  const port = $("wifi-port").value;
+  try {
+    setStatus("Saving WiFi settings to ESP32 NVS...");
+    const res = await serial.configureWifi({
+      ssid,
+      password: pass || undefined,
+      port,
+    });
+    if (res.telemetry) updateTelemetryUi(res.telemetry);
+    wifiDialog.close();
+    setStatus(res.ip ? `WiFi connected! IP: ${res.ip} (or esp-dumper.local).` : "WiFi settings saved (USB-only or check SSID/password in log).");
+  } catch (err) {
+    $("device-console-drawer").open = true;
+    setStatus(`WiFi setup failed: ${err.message}`);
+  }
+});
+
+$("btn-log-refresh-menu").addEventListener("click", async () => {
+  try {
+    const { telemetry } = await serial.runMenuCommand(null, 4000);
+    updateTelemetryUi(telemetry);
+    renderBusDiagnostics();
+    setStatus("Menu telemetry refreshed.");
+  } catch (err) {
+    setStatus(`Menu refresh failed: ${err.message}`);
+  }
+});
+$("btn-log-copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(deviceLogLines.join("\n"));
+    setStatus("Copied device activity log to clipboard.");
+  } catch {
+    setStatus("Clipboard copy blocked by browser permissions.");
+  }
+});
+$("btn-log-clear").addEventListener("click", () => {
+  deviceLogLines.length = 0;
+  $("device-log-code").textContent = "";
+  $("device-log-badge").textContent = "0";
+});
+
+$("btn-bm-add").addEventListener("click", () => {
+  if (!state.dump) return;
+  const label = $("bm-label").value.trim() || `Offset`;
+  state.bookmarks.push({ offset: state.selectedOffset || 0, label });
+  $("bm-label").value = "";
+  renderBookmarks();
+  setStatus(`Bookmarked ${fmtHexOff(state.selectedOffset || 0)} (${label}).`);
+});
+$("btn-bm-export").addEventListener("click", () => {
+  downloadBlob(
+    `${state.dump ? state.dump.name : "dump"}.bookmarks.json`,
+    JSON.stringify(state.bookmarks, null, 2),
+    "application/json",
+  );
+});
+
+$("strings-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  renderStringsTable();
+});
+$("strings-minlen").addEventListener("change", renderStringsTable);
 
 $("btn-ident-refresh").addEventListener("click", async () => {
   try {
@@ -1554,10 +1808,67 @@ $("btn-uart-export").addEventListener("click", () => {
   downloadBlob("uart_console_log.txt", state.uartText, "text/plain");
 });
 
+// ---- Global drag-and-drop & keyboard shortcuts ----
+let dragDepth = 0;
+const dropOverlay = $("global-drop-overlay");
+window.addEventListener("dragenter", (e) => {
+  if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+  dragDepth++;
+  dropOverlay.hidden = false;
+});
+window.addEventListener("dragover", (e) => {
+  if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+  e.preventDefault();
+});
+window.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlay.hidden = true;
+});
+window.addEventListener("drop", async (e) => {
+  if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+  if (e.target.closest && e.target.closest("#repair-dropzone")) {
+    dragDepth = 0;
+    dropOverlay.hidden = true;
+    return;
+  }
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlay.hidden = true;
+  await loadFilesBatch(e.dataTransfer.files);
+});
+
+window.addEventListener("keydown", (e) => {
+  const tag = (e.target && e.target.tagName) || "";
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-6]$/.test(e.key)) {
+    const idx = Number(e.key) - 1;
+    if (tabs[idx]) {
+      e.preventDefault();
+      selectTab(tabs[idx], true);
+    }
+    return;
+  }
+  if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const active = tabs.find((t) => t.getAttribute("aria-selected") === "true");
+    const map = {
+      "tab-identify": "db-search",
+      "tab-hex": "hex-search",
+      "tab-triage": "strings-filter",
+    };
+    const targetId = active && map[active.id];
+    if (targetId) {
+      e.preventDefault();
+      $(targetId).focus();
+    }
+  }
+});
+
 // ---- Init ----
 if (!("serial" in navigator)) {
   $("browser-warning").hidden = false;
   $("btn-connect").disabled = true;
 }
+renderBusDiagnostics();
+renderBookmarks();
 updateConnectionUi();
 loadCatalog();

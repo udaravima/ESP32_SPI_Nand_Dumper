@@ -6,7 +6,38 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Live ESP32-S3 Super Mini USB-Serial connection bugs (`src/main.cpp`,
+  `src/wifi_transport.cpp`, `src/nand_driver.cpp`, `web/serial_client.js`).**
+  - Intercept `"NBIN"` and `"SERP"` binary knocks directly inside `config_menu()`
+    (prefix-buffered with zero echo) so OpenFlash Studio and `dump.py --serial`
+    connect in **`~4 ms`** on a fresh boot instead of stalling on `Select> `.
+  - Skip the 30-second `WiFi.begin()` timeout immediately when WiFi SSID is
+    empty (menu exit `M → Q → V → S` dropped from `30+ s` to **`~0.8 s`**).
+  - Switch `MISO` pull configuration from `gpio_pullup_en()` to
+    `gpio_set_pull_mode(..., GPIO_PULLUP_ONLY)` in `nand_init()` and
+    `nand_bus_restore()` so the internal pulldown left by `eeprom_use_i2c()` is
+    cleared, eliminating phantom `SPI EEPROM` / `RDSR 0x00` detection on an
+    empty bus (now cleanly reports `0xFF 0xFF 0xFF` / `spi_sr=0xFF`).
+  - Made `web/serial_client.js` `knockNbin()` self-healing across instant
+    `NOK!`, wedged open `NRSP` sessions (`PEXIT00` recovery), and older
+    `v4.0.0-rc.3` firmware parked at `Select> `.
+
 ### Added
+- **OpenFlash Studio v1.1 bench enhancements (`web/`).**
+  - **Bus & hardware diagnostics** card (live I2C `0x50..0x57` ACK grid, SPI
+    `RDSR`, max page buffer, and automatic wiring/bare-board rail sanity notes).
+  - **Live Device Console & Activity Log** drawer (`<details>` disclosure with
+    Copy/Clear/Refresh Menu; auto-opens on connection errors).
+  - **WiFi Setup dialog (`#wifi-dialog`)** to provision ESP32 SSID, password,
+    and TCP port to NVS directly over USB-Serial.
+  - **Embedded Strings Extractor** (printable ASCII scan with min-length,
+    filter, and one-click Hex jumps), **Offset Bookmarks** (with JSON export),
+    **1-click synthetic 2-plane NAND Demo Dump**, **global drag-and-drop**
+    overlay, **inline SVG favicon** (eliminates `/favicon.ico` 404), and
+    keyboard shortcuts (`Alt+1..6`, `/`).
+  - Expanded Node test suite (`16/16` passing) covering `extractStrings()`,
+    `generateDemoDump()`, and all 3 `SerialClient.knockNbin()` recovery paths.
 - **OpenFlash Studio (`web/`).** Upgraded `web/` into a zero-install, zero-CDN
   6-tab static hardware workbench for Chrome/Edge (`NBIN` Session v5 over
   `navigator.serial`) and 100% offline `.bin` inspection, with

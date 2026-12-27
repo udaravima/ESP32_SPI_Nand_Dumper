@@ -9,6 +9,11 @@ static uint16_t s_port = 3333;
 bool wifi_transport_init(const wifi_transport_config_t *config) {
   s_port = config->port;
 
+  if (!config->ssid || config->ssid[0] == '\0') {
+    Serial.println("[*] WiFi SSID not set — skipping WiFi (USB-Serial ready).");
+    return false;
+  }
+
   Serial.printf("[*] Connecting to WiFi '%s'...\n", config->ssid);
   WiFi.begin(config->ssid, config->password);
 

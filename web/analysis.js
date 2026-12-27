@@ -536,3 +536,134 @@ export function parseSearchBytes(query, mode = "hex") {
   }
   return out;
 }
+
+export function extractStrings(data, { minLen = 6, maxResults = 500, filter = "" } = {}) {
+  const min = Math.max(2, Math.floor(minLen));
+  const cap = Math.max(1, Math.floor(maxResults));
+  const q = (filter || "").trim().toLowerCase();
+  const items = [];
+  let totalMatches = 0;
+  let runStart = -1;
+
+  const isPrintable = (b) => (b >= 0x20 && b <= 0x7e) || b === 0x09;
+
+  for (let i = 0; i <= data.length; i++) {
+    const ok = i < data.length && isPrintable(data[i]);
+    if (ok) {
+      if (runStart < 0) runStart = i;
+      continue;
+    }
+    if (runStart >= 0 && i - runStart >= min) {
+      // Build string strictly from the bounded run.
+      let s = "";
+      for (let k = runStart; k < i; k++) s += String.fromCharCode(data[k]);
+      if (!q || s.toLowerCase().includes(q)) {
+        totalMatches++;
+        if (items.length < cap) {
+          items.push({ offset: runStart, text: s });
+        }
+      }
+    }
+    runStart = -1;
+  }
+
+  return { totalMatches, items };
+}
+
+export function generateDemoDump() {
+  const pageSize = 2176;
+  const spareSize = 128;
+  const mainSize = pageSize - spareSize;
+  const pagesPerBlock = 64;
+  const totalBlocks = 2;
+  const totalPages = pagesPerBlock * totalBlocks;
+  const data = new Uint8Array(totalPages * pageSize);
+  data.fill(0xff);
+
+  const writeAscii = (off, str) => {
+    for (let i = 0; i < str.length && off + i < data.length; i++) {
+      data[off + i] = str.charCodeAt(i);
+    }
+  };
+  const writeBytes = (off, bytes) => {
+    data.set(bytes, off);
+  };
+
+  // Block 0, Page 0: boot header (uImage magic) + realistic boot strings
+  writeBytes(0, [0x27, 0x05, 0x19, 0x56, 0xde, 0xad, 0xbe, 0xef]);
+  writeAscii(0x40, "OpenFlash Demo Bootloader v1.0\0");
+  writeAscii(0x80, "console=ttyS0,115200 root=/dev/mtdblock2 rootfstype=squashfs\0");
+  writeAscii(0x100, "model=OpenLab-Router-Sim board=DEMO-S3-NAND\0");
+
+  // Block 0, Page 16: SquashFS magic + config strings
+  const sqfsOff = 16 * pageSize;
+  writeBytes(sqfsOff, [0x68, 0x73, 0x71, 0x73, 0x01, 0x00, 0x00, 0x00]);
+  writeAscii(sqfsOff + 0x40, "OpenFlash Demo RootFS SquashFS image\0");
+
+  // Block 0, Pages 20..35: high-entropy pseudo-random compressed payload (LCG)
+  let seed = 0x13579bdf;
+  for (let p = 20; p <= 35; p++) {
+    const base = p * pageSize;
+    for (let i = 0; i < mainSize; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      data[base + i] = (seed >>> 24) & 0xff;
+    }
+  }
+
+  // Block 0, Page 48: ELF magic
+  writeBytes(48 * pageSize, [0x7f, 0x45, 0x4c, 0x46, 0x01, 0x01, 0x01, 0x00]);
+  writeAscii(48 * pageSize + 0x20, "/lib/ld-musl-mips.so.1 demo_daemon\0");
+
+  // Block 1, Page 0: UBI# magic + factory bad-block marker 0x00 at spare+0
+  const blk1Off = pagesPerBlock * pageSize;
+  writeBytes(blk1Off, [0x55, 0x42, 0x49, 0x23, 0x01, 0x00, 0x00, 0x00]);
+  writeAscii(blk1Off + 0x40, "UBI volume demo metadata table\0");
+  data[blk1Off + mainSize] = 0x00; // simulated factory BBM on block 1 page 0
+
+  // Deterministic pseudo-parity pattern in spare region of active pages
+  for (let p = 0; p < totalPages; p++) {
+    const spareBase = p * pageSize + mainSize;
+    if (p === 0 || p === 16 || (p >= 20 && p <= 35) || p === 48 || p === pagesPerBlock) {
+      for (let s = 2; s < 18; s++) {
+        data[spareBase + s] = (p * 13 + s * 7) & 0xff;
+      }
+    }
+  }
+
+  const geom = {
+    pageSize,
+    spareSize,
+    pagesPerBlock,
+    totalBlocks,
+    totalPages,
+    bbm: { offset: 0, length: 1, good: 0xff, pages: ["first"] },
+  };
+  const meta = {
+    geometry: {
+      page_size: pageSize,
+      spare_size: spareSize,
+      pages_per_block: pagesPerBlock,
+      total_blocks: totalBlocks,
+      total_pages: totalPages,
+      mfr_id: 0x2c,
+      dev_id: 0x24,
+      page_addr_bits: 6,
+      flags: 0x08,
+      total_bytes: data.length,
+    },
+    profile: { name: "DEMO_2PLANE_NAND", source: "synthetic" },
+    ecc_on: false,
+    quad: false,
+    verify: true,
+    bytes_received: data.length,
+  };
+
+  return {
+    name: "demo_nand_2plane.bin",
+    data,
+    geom,
+    meta,
+    badPages: [17, 83],
+    healedPages: [],
+  };
+}

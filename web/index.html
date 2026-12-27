@@ -13,6 +13,7 @@
     } catch {}
   </script>
   <title>OpenFlash Studio — ESP32 Flash Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232f6fed'/%3E%3Cpath d='M9 9h14v14H9z' fill='none' stroke='%23fff' stroke-width='2.5'/%3E%3Cpath d='M13 5v4M19 5v4M13 23v4M19 23v4M5 13h4M5 19h4M23 13h4M23 19h4' stroke='%23fff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -33,6 +34,8 @@
     <div class="topbar-actions">
       <input id="file-quick-input" type="file" accept=".bin,.img,.rom,.dump,.json" multiple hidden>
       <button id="btn-load-file" type="button">Load .bin</button>
+      <button id="btn-load-demo" type="button" title="Load a synthetic 2-plane SPI NAND demo dump to explore all tabs offline">Demo dump</button>
+      <button id="btn-wifi-setup" type="button" disabled title="Configure ESP32 WiFi SSID, password, and TCP port over USB-Serial">WiFi setup</button>
       <button id="btn-power-cycle" type="button" disabled title="Power-cycle target rail for 700 ms">Power cycle</button>
       <button id="btn-mute" type="button" disabled title="Toggle carrier piezo buzzer">Mute</button>
       <button id="btn-refresh-tel" type="button" disabled title="Refresh telemetry and chip info">Refresh</button>
@@ -99,6 +102,24 @@
                 </div>
               </div>
               <div id="pinout-host" class="pinout-host"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Bus &amp; hardware diagnostics</h2>
+              <span id="diag-status-tag" class="tag">Idle</span>
+            </div>
+            <div class="diag-grid">
+              <div>
+                <p class="diag-label">I2C EEPROM scan (<code>0x50..0x57</code>)</p>
+                <div id="diag-i2c-grid" class="i2c-grid" aria-label="I2C address acknowledgement scan"></div>
+              </div>
+              <dl class="kv">
+                <dt>SPI <code>RDSR</code></dt><dd id="diag-spi-sr" class="mono">—</dd>
+                <dt>Max page buffer</dt><dd id="diag-max-page" class="mono">—</dd>
+                <dt>Bus sanity</dt><dd id="diag-sanity">Connect a board to run live bus diagnostics.</dd>
+              </dl>
             </div>
           </div>
 
@@ -300,6 +321,16 @@
 
             <div id="hex-container" class="hex-container"></div>
 
+            <div class="bookmarks-bar">
+              <div class="actions">
+                <label class="visually-hidden" for="bm-label">Bookmark label</label>
+                <input id="bm-label" type="text" placeholder="Bookmark label (e.g. U-Boot env)" size="24">
+                <button id="btn-bm-add" type="button" disabled>Bookmark offset</button>
+                <button id="btn-bm-export" type="button" disabled>Export JSON</button>
+              </div>
+              <div id="bm-list" class="bm-list" aria-label="Saved offset bookmarks"></div>
+            </div>
+
             <div id="byte-decode" class="decode-bar mono" aria-label="Selected byte decoder">
               <span>Offset: <strong id="dec-off">—</strong></span>
               <span>Page: <strong id="dec-page">—</strong></span>
@@ -448,6 +479,44 @@
               </table>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 id="strings-heading">Embedded strings extractor</h2>
+                <p id="strings-count" class="hint">Load a dump to scan printable ASCII strings.</p>
+              </div>
+              <search>
+                <form id="strings-form" class="filters">
+                  <label class="field-inline">
+                    <span class="visually-hidden">Filter strings</span>
+                    <input id="strings-filter" type="search" placeholder="Filter (e.g. root, http, pass)">
+                  </label>
+                  <label class="field-compact" for="strings-minlen">Min len
+                    <select id="strings-minlen">
+                      <option value="4">4</option>
+                      <option value="6" selected>6</option>
+                      <option value="8">8</option>
+                      <option value="12">12</option>
+                    </select>
+                  </label>
+                  <button id="btn-extract-strings" type="submit" disabled>Extract</button>
+                </form>
+              </search>
+            </div>
+            <div tabindex="0" role="region" aria-labelledby="strings-heading" class="table-wrapper mt-sm">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Offset</th>
+                    <th scope="col">String</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="strings-tbody"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -487,7 +556,49 @@
         </div>
       </section>
     </div>
+
+    <details id="device-console-drawer" class="console-drawer">
+      <summary>Device console &amp; activity log <span id="device-log-badge" class="tag">0</span></summary>
+      <div class="console-drawer-body">
+        <div class="actions mb-xs">
+          <button id="btn-log-refresh-menu" type="button" disabled>Read menu status</button>
+          <button id="btn-log-copy" type="button">Copy log</button>
+          <button id="btn-log-clear" type="button">Clear</button>
+        </div>
+        <pre role="region" aria-label="Device activity log" tabindex="0" class="device-log-pre"><code id="device-log-code"></code></pre>
+      </div>
+    </details>
   </main>
+
+  <div id="global-drop-overlay" class="drop-overlay" hidden>
+    <p>Drop <code>.bin</code>, <code>.meta.json</code>, or <code>.badpages.json</code> to open</p>
+  </div>
+
+  <!-- WiFi Setup Dialog -->
+  <dialog id="wifi-dialog" closedby="any" aria-labelledby="wifi-dlg-title">
+    <div class="dlg-head">
+      <h1 id="wifi-dlg-title">Configure ESP32 WiFi</h1>
+      <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
+    </div>
+    <p class="hint mb-sm">Saves credentials to the ESP32's NVS over USB-Serial so you can also dump over WiFi (<code>esp-dumper.local</code>). Leave SSID blank to stay USB-only.</p>
+    <form id="wifi-form" class="form-grid">
+      <div class="field span-2">
+        <label for="wifi-ssid">WiFi SSID</label>
+        <input id="wifi-ssid" type="text" placeholder="Leave blank for USB-only" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="wifi-pass">WiFi Password</label>
+        <input id="wifi-pass" type="password" placeholder="Optional" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="wifi-port">TCP Port</label>
+        <input id="wifi-port" type="number" min="1" max="65535" value="3333" required>
+      </div>
+      <div class="actions span-2">
+        <button id="btn-wifi-save" class="primary" type="submit">Save &amp; connect WiFi</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Chip Profile Detail Dialog -->
   <dialog id="chip-dialog" closedby="any" aria-labelledby="chip-dlg-title">

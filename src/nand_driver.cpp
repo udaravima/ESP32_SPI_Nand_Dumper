@@ -75,9 +75,9 @@ esp_err_t nand_init(const nand_config_t *config, int max_page_size) {
 
   esp_err_t ret = spi_bus_initialize(NAND_SPI_HOST, &s_buscfg, SPI_DMA_CH_AUTO);
   if (ret != ESP_OK) return ret;
-  // Pull MISO up so an empty socket (or a chip ignoring an opcode) reads 0xFF
-  // rather than noise: detection then sees a flat ID, not a random one.
-  gpio_pullup_en((gpio_num_t)config->pin_d1);
+  // Pull MISO up (and clear any prior pulldown left by I2C mode) so an empty
+  // socket (or a chip ignoring an opcode) reads 0xFF rather than 0x00 or noise.
+  gpio_set_pull_mode((gpio_num_t)config->pin_d1, GPIO_PULLUP_ONLY);
   ret = spi_bus_add_device(NAND_SPI_HOST, &s_devcfg, &s_spi);
   if (ret != ESP_OK) return ret;
 
@@ -117,7 +117,7 @@ esp_err_t nand_bus_restore(void) {
   if (s_spi) return ESP_OK;
   esp_err_t ret = spi_bus_initialize(NAND_SPI_HOST, &s_buscfg, SPI_DMA_CH_AUTO);
   if (ret != ESP_OK) return ret;
-  gpio_pullup_en((gpio_num_t)s_buscfg.miso_io_num);
+  gpio_set_pull_mode((gpio_num_t)s_buscfg.miso_io_num, GPIO_PULLUP_ONLY);
   return spi_bus_add_device(NAND_SPI_HOST, &s_devcfg, &s_spi);
 }
 

@@ -384,16 +384,101 @@ void show_menu() {
   Serial.print(  "  Select> ");
 }
 
+// Pending binary knock received while parked inside config_menu().
+enum menu_knock_t { KNOCK_NONE = 0, KNOCK_NBIN, KNOCK_SERP };
+static menu_knock_t g_menu_knock = KNOCK_NONE;
+
+static bool is_knock_prefix(const String &s) {
+  return s == "N" || s == "NB" || s == "NBI" || s == "NBIN" ||
+         s == "S" || s == "SE" || s == "SER" || s == "SERP";
+}
+
+// Menu-only line reader that intercepts "NBIN" and "SERP" with zero echo so
+// USB-Serial clients (OpenFlash Studio / dump.py --serial / flashrom serprog)
+// connect immediately even on a freshly booted board parked at `Select> `.
+static String read_menu_line() {
+  String line = "";
+  bool holding_echo = false;
+  while (true) {
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c == '\n' || c == '\r') {
+        if (holding_echo) Serial.print(line);
+        Serial.println();
+        delay(5);
+        while (Serial.available()) {
+          char next = Serial.peek();
+          if (next == '\r' || next == '\n') Serial.read();
+          else break;
+        }
+        break;
+      } else if (c == 127 || c == 8) {  // backspace
+        if (line.length() > 0) {
+          line.remove(line.length() - 1);
+          if (!holding_echo) Serial.print("\b \b");
+          else if (!is_knock_prefix(line)) {
+            Serial.print(line);
+            holding_echo = false;
+          }
+        }
+      } else {
+        line += c;
+        if (line == "NBIN") {
+          g_menu_knock = KNOCK_NBIN;
+          return "S";
+        }
+        if (line == "SERP") {
+          g_menu_knock = KNOCK_SERP;
+          return "S";
+        }
+        if (is_knock_prefix(line)) {
+          holding_echo = true;
+        } else {
+          if (holding_echo) {
+            Serial.print(line);
+            holding_echo = false;
+          } else {
+            Serial.print(c);
+          }
+        }
+      }
+    }
+    delay(1);
+  }
+  line.trim();
+  return line;
+}
+
+static void serve_session(const link_transport_t *transport, bool quiet);
+static void serve_serprog(const link_transport_t *transport);
+
+static bool serve_pending_knock() {
+  if (g_menu_knock == KNOCK_NONE) return false;
+  menu_knock_t k = g_menu_knock;
+  g_menu_knock = KNOCK_NONE;
+  link_transport_t sl = serial_transport_link();
+  if (k == KNOCK_NBIN) {
+    sl.write(sl.ctx, (const uint8_t *)"NOK!", 4);
+    serve_session(&sl, true);
+  } else {
+    sl.write(sl.ctx, (const uint8_t *)"SOK!", 4);
+    serve_serprog(&sl);
+  }
+  return true;
+}
+
 void config_menu() {
+  g_menu_knock = KNOCK_NONE;
   show_menu();
 
   while (true) {
-    String input = read_serial_line();
+    String input = read_menu_line();
     if (input.length() == 0) { Serial.print("  Select> "); continue; }
 
     char choice = toupper(input.charAt(0));
 
     if (choice == 'S') {
+      if (g_menu_knock != KNOCK_NONE) return;
       if (chip_family_is_eeprom(cur_family()) && !g_known)
         Serial.println("[!] No EEPROM part picked: dump.py --chip NAME must push one before a dump.");
       Serial.println("[*] Starting with current settings...");
@@ -1069,6 +1154,17 @@ void setup() {
   // ---- Load saved settings (over detected defaults), then configure ----
   load_persisted_config();
   config_menu();
+  if (g_menu_knock != KNOCK_NONE) {
+    if (!g_known && cfg_family == CHIP_FAMILY_SPI_NOR) {
+      nand_profile_manual_nor(&g_active, cfg_nor_size);
+    } else if (!g_known && !chip_family_is_eeprom(cfg_family)) {
+      nand_profile_manual(&g_active, cfg_page_size, cfg_spare_size, cfg_pages_per_block,
+                          cfg_total_blocks, cfg_planes);
+    }
+    apply_quiet_settings();
+    serve_pending_knock();
+    return;
+  }
   persist_config();
   apply_runtime_settings();
 
@@ -1097,6 +1193,12 @@ void loop() {
     if (c == 'M' || c == 'm') {
       while (Serial.available()) Serial.read();   // drain the rest of the line
       config_menu();
+      if (g_menu_knock != KNOCK_NONE) {
+        apply_quiet_settings();
+        serve_pending_knock();
+        announced = false;
+        return;
+      }
       persist_config();
       apply_runtime_settings();
       if (!wifi_transport_ready()) {
