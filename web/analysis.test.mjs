@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   carveSlice,
   computeTriage,
+  extractStrings,
   findPattern,
+  generateDemoDump,
   majorityBytes,
   markerPages,
   parseSearchBytes,
@@ -181,4 +183,56 @@ test("computeVirtualWindow and rowToScrollTop scale cleanly to 256 MiB", () => {
     maxVirtualHeight: maxVh,
   });
   assert.ok(Math.abs(jumped.firstRow - targetRow) <= 3);
+});
+
+test("extractStrings respects minLen, filter, maxResults, and byte offsets", () => {
+  const buf = new Uint8Array(64).fill(0xff);
+  const enc = new TextEncoder();
+  buf.set(enc.encode("ab"), 2); // too short for minLen=4
+  buf.set(enc.encode("OpenFlash_Boot"), 10);
+  buf.set(enc.encode("console=ttyS0,115200"), 32);
+
+  const all = extractStrings(buf, { minLen: 4 });
+  assert.equal(all.totalMatches, 2);
+  assert.equal(all.items[0].offset, 10);
+  assert.equal(all.items[0].text, "OpenFlash_Boot");
+  assert.equal(all.items[1].offset, 32);
+
+  const filtered = extractStrings(buf, { minLen: 4, filter: "TTYS0" });
+  assert.equal(filtered.totalMatches, 1);
+  assert.equal(filtered.items[0].offset, 32);
+
+  const capped = extractStrings(buf, { minLen: 4, maxResults: 1 });
+  assert.equal(capped.totalMatches, 2);
+  assert.equal(capped.items.length, 1);
+});
+
+test("generateDemoDump produces valid 2-plane NAND image with signatures, BBM, and strings", () => {
+  const demo = generateDemoDump();
+  assert.equal(demo.data.length, 2 * 64 * 2176);
+  assert.equal(demo.geom.pageSize, 2176);
+  assert.equal(demo.geom.spareSize, 128);
+  assert.deepEqual(demo.badPages, [17, 83]);
+
+  const bbm = scanBadBlocks(demo.data, {
+    pageSize: demo.geom.pageSize,
+    spareSize: demo.geom.spareSize,
+    pagesPerBlock: demo.geom.pagesPerBlock,
+    bbm: demo.geom.bbm,
+  });
+  assert.deepEqual(bbm.badBlocks, [1]);
+
+  const triage = computeTriage(demo.data, {
+    pageSize: demo.geom.pageSize,
+    pagesPerBlock: demo.geom.pagesPerBlock,
+  });
+  assert.equal(triage.planesCheck.affected, 0);
+  const sigNames = triage.signatures.map((s) => s.name);
+  assert.ok(sigNames.includes("U-Boot uImage"));
+  assert.ok(sigNames.includes("SquashFS (LE)"));
+  assert.ok(sigNames.includes("UBI#"));
+  assert.ok(sigNames.includes("ELF"));
+
+  const strs = extractStrings(demo.data, { minLen: 8, filter: "OpenFlash" });
+  assert.ok(strs.totalMatches >= 2);
 });

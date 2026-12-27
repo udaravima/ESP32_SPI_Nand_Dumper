@@ -887,7 +887,140 @@ dialog::backdrop {
 .mt-xs { margin-top: 0.3rem; }
 .mt-sm { margin-top: 0.65rem; }
 .mt-md { margin-top: 0.9rem; }
+.mb-xs { margin-bottom: 0.35rem; }
+.mb-sm { margin-bottom: 0.65rem; }
 code { font-family: var(--mono); font-size: 0.9em; }
+
+/* Bus & hardware diagnostics */
+.diag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 0.85rem;
+  align-items: start;
+}
+.diag-label {
+  margin: 0 0 0.4rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.i2c-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(56px, 1fr));
+  gap: 0.35rem;
+}
+.i2c-cell {
+  text-align: center;
+  padding: 0.3rem 0.25rem;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--elev);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.i2c-cell.ack {
+  border-color: var(--ok);
+  color: var(--ok);
+  font-weight: 600;
+}
+
+/* Bookmarks bar */
+.bookmarks-bar {
+  margin-top: 0.55rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.bm-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.bm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--elev);
+  font-size: 0.78rem;
+}
+.bm-chip button {
+  padding: 0 0.25rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.bm-chip .bm-del {
+  color: var(--muted);
+}
+.bm-chip .bm-del:hover {
+  color: var(--bad);
+}
+
+/* Device console disclosure drawer */
+.console-drawer {
+  margin-top: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.console-drawer > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5ch;
+  padding: 0.55rem 0.85rem;
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+.console-drawer > summary::before {
+  content: "▸";
+  display: inline-block;
+  transition: rotate 0.2s;
+}
+.console-drawer[open] > summary::before {
+  rotate: 90deg;
+}
+.console-drawer-body {
+  padding: 0 0.85rem 0.85rem;
+}
+.device-log-pre {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--elev);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Global drag-and-drop overlay */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  background: rgb(15 23 42 / 0.65);
+  border: 3px dashed var(--accent);
+  color: #fff;
+  font-size: 1.15rem;
+  font-weight: 600;
+  pointer-events: none;
+}
+.drop-overlay[hidden] {
+  display: none;
+}
 
 .tag {
   display: inline-block;

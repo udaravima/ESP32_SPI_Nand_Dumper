@@ -20,12 +20,12 @@ For installation and daily usage, see [README.md](README.md) and
 | Layer | Status | Evidence / Scope |
 |---|---|---|
 | **Host Python suite** | ✅ Passing | `python3 -m pytest -q` (182 tests: chip DB, tools, CPL exporter, Python↔JS parity, golden vectors) |
-| **OpenFlash Studio (`web/`)** | ✅ Passing | `node --test web/*.test.mjs` (13/13: protocol, analysis, virtual hex window, catalog blobs, telemetry parser) |
+| **OpenFlash Studio (`web/`)** | ✅ Passing | `node --test web/*.test.mjs` (16/16: protocol, analysis, strings, demo dump, virtual hex window, catalog blobs, telemetry parser, `SerialClient` self-healing knock) |
 | **Native C Unity suite** | ✅ Passing | `pio test -e native` (9 suites: pure, profile, sim, nor, eeprom, mw, session, serprog, tools) |
-| **Firmware builds (3 targets)** | ✅ Passing | `esp32dev`, `esp32-s3-devkitc-1`, `esp32-s3-supermini` in CI |
+| **Firmware builds (3 targets)** | ✅ Passing | `esp32dev`, `esp32-s3-devkitc-1`, `esp32-s3-supermini` |
+| **ESP32-S3 Super Mini live USB-CDC** | ✅ Verified on silicon | Flashed `esp32-s3-supermini`; instant `NBIN` knock from `config_menu()` (`4 ms`), empty bus `0xFF`/`spi_sr=0xFF` (no phantom `RDSR 0x00`), Session v5 `'I'`/`'C'` (`6 ms`), `M→Q→V→S` (`824 ms`), repeat `NBIN` (`7 ms`) |
 | **Carrier v2.1 KiCad 10 PCB** | ✅ DRC/ERC clean | `0` ERC/DRC errors, `0` non-library warnings, `56/56` BOM↔CPL parity, SI-polished `0.45 mm` `5V` trunk & `3W` clock spacing; audited safe to fabricate bare PCB |
-| **Live browser UI check** | ⏳ Pending | Automated browser verification could not attach to a live Chrome DevTools session; verify manually in Chrome/Edge against hardware |
-| **Physical silicon bring-up** | ⏳ Pending | `ESP32-S3 Super Mini` + Carrier v2.1 bench testing (`docs/hardware-test-plan.md`) still required before tagging `v4.0.0` stable |
+| **Physical flash-chip & Carrier v2.1 bring-up** | ⏳ Pending | Attach Carrier v2.1 PCB + real NAND/NOR/EEPROM chips and run `docs/hardware-test-plan.md` stages 1–6 before tagging `v4.0.0` stable |
 
 ## 3. Hardware Summary
 
@@ -36,11 +36,10 @@ For installation and daily usage, see [README.md](README.md) and
 
 ## 4. Ordered Next Milestones
 
-1. **ESP32-S3 Super Mini live USB-CDC & OpenFlash Studio test** — ensure `/dev/ttyACM0` is visible, flash `esp32-s3-supermini`, press `S` once in serial monitor, close monitor, serve `web/`, and test WebSerial connection + `'I'`/`'C'` commands.
-2. **Carrier v2.1 silicon bring-up & benchmarks** — assemble Carrier v2.1 and run [docs/hardware-test-plan.md](docs/hardware-test-plan.md) stages 0–6 (measure `V_TGT`/`VBAT`, `1.8 V`/`3.3 V` switching, `I2C1` OLED, buzzer, `J5` UART bridge, `GPIO0` power-cycle, and real throughput).
-3. **Option 2 — `tools/studio_server.py` companion bridge** — lightweight local Python server serving `web/` and bridging browser WebSocket/HTTP requests to WiFi TCP (`esp-dumper.local` / IP) and local serial ports (with unit tests and CI).
-4. **Cut `v4.0.0` stable release** — once physical silicon testing passes on real chips and Carrier v2.1.
-5. **Begin v3.0 OpenLab Pro** — follow [docs/ROADMAP_V3_OPENLAB_PRO.md](docs/ROADMAP_V3_OPENLAB_PRO.md).
+1. **Carrier v2.1 silicon bring-up & real-chip benchmarks** — assemble Carrier v2.1 and run [docs/hardware-test-plan.md](docs/hardware-test-plan.md) stages 0–6 (bare `ESP32-S3 Super Mini` USB-CDC Session v5 is already verified on silicon!).
+2. **Option 2 — `tools/studio_server.py` companion bridge** — lightweight local Python server serving `web/` and bridging browser WebSocket/HTTP requests to WiFi TCP (`esp-dumper.local` / IP) and local serial ports (with unit tests and CI).
+3. **Cut `v4.0.0` stable release** — once physical silicon testing passes on real chips and Carrier v2.1.
+4. **Begin v3.0 OpenLab Pro** — follow [docs/ROADMAP_V3_OPENLAB_PRO.md](docs/ROADMAP_V3_OPENLAB_PRO.md).
 
 ## 5. Critical Gotchas & Invariants
 
