@@ -47,6 +47,7 @@ unit-tested on the host) from **hardware-coupled** drivers and transport glue.
 | [`dump_pipe.h`](../src/dump_pipe.h) / [`.cpp`](../src/dump_pipe.cpp) | 2-slot ping-pong ring state for overlapping SPI reads and transport writes | ✅ host-testable |
 | [`serprog.h`](../src/serprog.h) / [`.cpp`](../src/serprog.cpp) | Read-only `flashrom` `serprog` engine (`S_NAK` on write/erase/status mutations) | ✅ host-testable |
 | [`hat_ctrl.h`](../src/hat_ctrl.h) / [`.cpp`](../src/hat_ctrl.cpp) | Carrier v2.1 `V_TGT`/`VBAT` divider scaling, rail classification, and LiPo `%` helpers | ✅ host-testable |
+| [`pin_diag.h`](../src/pin_diag.h) / [`.cpp`](../src/pin_diag.cpp) | Weak-pull-only (zero `OUTPUT`) pin-continuity & short self-test (`CS#`/`CLK`/`D0..D3`, Carrier v2.1 aware) | ✅ host-testable |
 | [`link_transport.h`](../src/link_transport.h) | Transport-agnostic byte-stream vtable shared by WiFi TCP and USB/Serial | — interface |
 | [`board_pins.h`](../src/board_pins.h) | Per-target pinout macros (`esp32dev`, `esp32-s3-devkitc-1`, `BOARD_S3_SUPERMINI`) | — macros |
 | [`config_nvs.cpp`](../src/config_nvs.cpp) | NVS config persistence via `Preferences` | ❌ hardware |
@@ -85,6 +86,7 @@ over USB/Serial), `"SERP"` (`flashrom serprog`), or TCP clients.
 | [`tools/import_flashrom.py`](../tools/import_flashrom.py) | Import SPI NOR chip definitions from flashrom into `db/chips/spi-nor/flashrom-*.yml` |
 | [`tools/chips_yml_to_db.py`](../tools/chips_yml_to_db.py) | One-shot converter from legacy v3 `chips.yml` |
 | [`tools/export_jlcpcb_cpl.py`](../tools/export_jlcpcb_cpl.py) | Convert KiCad `*-pos.csv` into exact JLCPCB CPL + SMD Economic PCBA BOM/CPL pairs |
+| [`tools/studio_server.py`](../tools/studio_server.py) | Stdlib HTTP + RFC 6455 WebSocket companion bridge (`/ws/tcp`, `/ws/serial`, `/api/*`, loopback-locked) for OpenFlash Studio |
 
 ## OpenFlash Studio (`web/`)
 

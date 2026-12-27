@@ -278,6 +278,7 @@ export function createHexView(containerEl, { onSelectByte = null, bytesPerRow = 
   });
   containerEl.addEventListener("keydown", (e) => {
     if (!data || !data.length) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const vh = containerEl.clientHeight || 400;
     const pageRows = Math.max(1, Math.floor(vh / rowHeight) - 1);
     const cur = selectedOffset >= 0 ? selectedOffset : currentFirstRow * bytesPerRow;
@@ -302,6 +303,22 @@ export function createHexView(containerEl, { onSelectByte = null, bytesPerRow = 
     resizeObserver.observe(containerEl);
   }
 
+  function syncSpacerHeight() {
+    if (!data || !data.length) {
+      spacer.style.height = "0px";
+      return;
+    }
+    const vh = containerEl.clientHeight || 400;
+    const win = computeVirtualWindow({
+      totalBytes: data.length,
+      bytesPerRow,
+      rowHeight,
+      viewportHeight: vh,
+      scrollTop: containerEl.scrollTop,
+    });
+    spacer.style.height = `${win.virtualHeight}px`;
+  }
+
   return {
     setData(bytes, nextGeom = null) {
       data = bytes;
@@ -314,10 +331,14 @@ export function createHexView(containerEl, { onSelectByte = null, bytesPerRow = 
         };
         rebuildBbmSet();
       }
+      syncSpacerHeight();
       containerEl.scrollTop = 0;
       selectedOffset = data && data.length ? 0 : -1;
       scheduleRender();
-      if (onSelectByte && data && data.length) onSelectByte(0, data[0]);
+      if (onSelectByte) {
+        if (data && data.length) onSelectByte(0, data[0]);
+        else onSelectByte(-1, 0);
+      }
     },
     setGeometry(nextGeom) {
       geom = {
@@ -331,6 +352,7 @@ export function createHexView(containerEl, { onSelectByte = null, bytesPerRow = 
     },
     jumpToOffset(offset) {
       if (!data || !data.length) return;
+      syncSpacerHeight();
       const clamped = Math.max(0, Math.min(data.length - 1, Math.floor(offset)));
       const row = Math.floor(clamped / bytesPerRow);
       const vh = containerEl.clientHeight || 400;

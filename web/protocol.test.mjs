@@ -24,6 +24,7 @@ import {
   parseCfgReply,
   parseHeader,
   parseInfo,
+  parsePinDiagText,
   parsePushEcho,
   parseTelemetryText,
   scanSignatures,
@@ -321,4 +322,108 @@ test("SerialClient.knockNbin handles instant NOK!, NRSP recovery, and Select> me
     assert.equal(written.includes("S\n"), true);
     await client.disconnect();
   }
+});
+
+test("parsePinDiagText parses Carrier v2.1 and fault reports", () => {
+  const sample = [
+    "  [*] Pin-continuity self-test (weak-pull only, CS# safe):",
+    "    Board: Carrier v2.1 (V_TGT ON: 3308 mV)",
+    "    PIN  CS#  GPIO10 : PU=1 PD=0 -> OK_UNIDIR (ESP32->U3 only)",
+    "    PIN  CLK  GPIO12 : PU=1 PD=0 -> OK_UNIDIR (ESP32->U3 only)",
+    "    PIN  D0   GPIO11 : PU=1 PD=1 -> OK_TXS_PU (U4 10k pull-up)",
+    "    PIN  D1   GPIO13 : PU=1 PD=1 -> OK_TXS_PU (U4 10k pull-up)",
+    "    PIN  D2   GPIO8  : PU=0 PD=0 -> STUCK_LOW (short to GND)",
+    "    PIN  D3   GPIO9  : PU=1 PD=1 -> OK_TXS_PU (U4 10k pull-up)",
+    "  [!] Pin diag: FAIL (1 fault, 0 warn)",
+  ].join("\n");
+  const d = parsePinDiagText(sample);
+  assert.equal(d.board, "Carrier v2.1 (V_TGT ON: 3308 mV)");
+  assert.equal(d.pins.length, 6);
+  assert.equal(d.pass, false);
+  assert.equal(d.faults, 1);
+  assert.equal(d.warnings, 0);
+  assert.equal(d.pins[4].name, "D2");
+  assert.equal(d.pins[4].gpio, 8);
+  assert.equal(d.pins[4].state, "STUCK_LOW");
+});
+
+test("SerialClient Bridge TCP (no NBIN, per-op WS, menu guard) and Bridge Serial", async () => {
+  const openedUrls = [];
+  const sentFrames = [];
+  const makeFakeWs = (handler) => (url) => {
+    openedUrls.push(url);
+    const ws = {
+      binaryType: "arraybuffer",
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      send(data) {
+        const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+        sentFrames.push(u8);
+        handler(url, u8, (reply) => {
+          queueMicrotask(() => ws.onmessage && ws.onmessage({ data: reply.buffer.slice(reply.byteOffset, reply.byteOffset + reply.byteLength) }));
+        });
+      },
+      close(code = 1000, reason = "") {
+        queueMicrotask(() => ws.onclose && ws.onclose({ code, reason }));
+      },
+    };
+    queueMicrotask(() => ws.onopen && ws.onopen());
+    return ws;
+  };
+
+  const infoPayload = new Uint8Array(40);
+  infoPayload[0] = 5; infoPayload[1] = 2;
+  new DataView(infoPayload.buffer).setUint32(2, 4096, true);
+  infoPayload.set(new TextEncoder().encode("TCP_TEST"), 10);
+  const cfgPayload = new Uint8Array(12);
+  new DataView(cfgPayload.buffer).setUint32(0, 10000000, true);
+
+  const client = new SerialClient();
+  await client.connectBridgeTcp({
+    wsBase: "ws://127.0.0.1:8765",
+    host: "esp-dumper.local",
+    port: 3333,
+    wsFactory: makeFakeWs((_url, bytes, reply) => {
+      if (bytes[0] === 0x49) reply(encodeNrsp("I", 0, infoPayload));
+      else if (bytes[0] === 0x43) reply(encodeNrsp("C", 0, cfgPayload));
+    }),
+  });
+  assert.equal(client.capabilities.binarySession, true);
+  assert.equal(client.capabilities.serialMenu, false);
+  const { info, cfg } = await client.identify();
+  assert.equal(info.name, "TCP_TEST");
+  assert.equal(cfg.clockHz, 10000000);
+  // First frame over TCP must be 'I' directly (NO 'NBIN'!)
+  assert.equal(sentFrames[0][0], 0x49);
+  assert.equal(openedUrls[0], "ws://127.0.0.1:8765/ws/tcp?host=esp-dumper.local&port=3333");
+  await assert.rejects(() => client.runMenuCommand("D"), /requires USB-Serial/);
+  await client.disconnect();
+
+  // readUntilSentinel enforces cumulative discard cap across chunks
+  const { client: c2, push } = createMockSerial(() => {});
+  const p = c2.readUntilSentinel(new TextEncoder().encode("NOK!"), 10, 500);
+  push("1234567");
+  push("8901234");
+  await assert.rejects(() => p, /discard limit/);
+  await c2.disconnect();
+
+  // Bridge Serial UART disconnect() must not deadlock when _uartLoop is awaiting readChunk(0)
+  const enc = new TextEncoder();
+  const c3 = new SerialClient();
+  await c3.connectBridgeSerial({
+    wsBase: "ws://127.0.0.1:8765",
+    port: "/dev/ttyACM0",
+    wsFactory: makeFakeWs((_url, bytes, reply) => {
+      const txt = new TextDecoder().decode(bytes);
+      if (txt === "M\n") reply(enc.encode("  Select> "));
+      else if (txt === "U\n") reply(enc.encode("[*] Target UART bridge active\r\n"));
+    }),
+  });
+  await c3.enterUartBridge(() => {});
+  assert.equal(c3.inUartBridge, true);
+  await c3.disconnect(); // would hang forever before P0 #2 fix
+  assert.equal(c3.connected, false);
+  assert.equal(c3.inUartBridge, false);
 });

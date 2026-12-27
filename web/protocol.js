@@ -452,3 +452,28 @@ export function scanSignatures(bytes, maxHits = 64, step = 512) {
   }
   return hits;
 }
+
+export function parsePinDiagText(text) {
+  const pins = [];
+  const rowRe = /^\s*PIN\s+(CS#|CLK|D0|D1|D2|D3)\s+GPIO(\d+)\s*:\s*PU=([01])\s+PD=([01])\s*->\s*([A-Z0-9_]+)(?:\s*\(([^)]*)\))?/gm;
+  let m;
+  while ((m = rowRe.exec(text)) !== null) {
+    pins.push({
+      name: m[1],
+      gpio: Number(m[2]),
+      pu: Number(m[3]),
+      pd: Number(m[4]),
+      state: m[5],
+      detail: m[6] ? m[6].trim() : "",
+    });
+  }
+  const boardMatch = text.match(/^\s*Board:\s*(.+)$/m);
+  const sumMatch = text.match(/Pin diag:\s*(PASS|FAIL)\s*\((\d+)\s*fault,\s*(\d+)\s*warn\)/);
+  return {
+    board: boardMatch ? boardMatch[1].trim() : "",
+    pins,
+    pass: sumMatch ? sumMatch[1] === "PASS" : pins.length > 0 && pins.every((p) => p.state.startsWith("OK_")),
+    faults: sumMatch ? Number(sumMatch[2]) : 0,
+    warnings: sumMatch ? Number(sumMatch[3]) : 0,
+  };
+}

@@ -43,18 +43,19 @@
         <span class="theme-label-dark">Dark</span>
         <span class="theme-label-light">Light</span>
       </button>
+      <button id="btn-bridge" type="button" title="Connect via OpenFlash Studio Companion Bridge (WiFi TCP or Bridge Serial)">Bridge / WiFi</button>
       <button id="btn-connect" class="primary" type="button">Connect USB-Serial</button>
     </div>
   </header>
 
   <nav class="tabbar-wrap" aria-label="Workspace tabs">
     <div id="tablist" class="tablist" role="tablist" aria-label="OpenFlash Studio workspaces">
-      <button type="button" role="tab" id="tab-identify" aria-selected="true" data-panel="panel-identify">Identify &amp; Chip DB</button>
-      <button type="button" role="tab" id="tab-dump" aria-selected="false" tabindex="-1" data-panel="panel-dump">Dump &amp; Heal</button>
-      <button type="button" role="tab" id="tab-hex" aria-selected="false" tabindex="-1" data-panel="panel-hex">Hex &amp; OOB Inspector</button>
-      <button type="button" role="tab" id="tab-verify" aria-selected="false" tabindex="-1" data-panel="panel-verify">Verify, Diff &amp; Repair</button>
-      <button type="button" role="tab" id="tab-triage" aria-selected="false" tabindex="-1" data-panel="panel-triage">Firmware Triage &amp; Carve</button>
-      <button type="button" role="tab" id="tab-uart" aria-selected="false" tabindex="-1" data-panel="panel-uart">Target UART Console</button>
+      <button type="button" role="tab" id="tab-identify" aria-selected="true" aria-controls="panel-identify" data-panel="panel-identify">Identify &amp; Chip DB</button>
+      <button type="button" role="tab" id="tab-dump" aria-selected="false" aria-controls="panel-dump" tabindex="-1" data-panel="panel-dump">Dump &amp; Heal</button>
+      <button type="button" role="tab" id="tab-hex" aria-selected="false" aria-controls="panel-hex" tabindex="-1" data-panel="panel-hex">Hex &amp; OOB Inspector</button>
+      <button type="button" role="tab" id="tab-verify" aria-selected="false" aria-controls="panel-verify" tabindex="-1" data-panel="panel-verify">Verify, Diff &amp; Repair</button>
+      <button type="button" role="tab" id="tab-triage" aria-selected="false" aria-controls="panel-triage" tabindex="-1" data-panel="panel-triage">Firmware Triage &amp; Carve</button>
+      <button type="button" role="tab" id="tab-uart" aria-selected="false" aria-controls="panel-uart" tabindex="-1" data-panel="panel-uart">Target UART Console</button>
     </div>
   </nav>
 
@@ -108,7 +109,10 @@
           <div class="card">
             <div class="card-head">
               <h2>Bus &amp; hardware diagnostics</h2>
-              <span id="diag-status-tag" class="tag">Idle</span>
+              <div class="actions">
+                <button id="btn-pin-diag" type="button" disabled title="Run weak-pull pin-continuity self-test ('[D]') with CS# safely deselected">Run pin self-test ('D')</button>
+                <span id="diag-status-tag" class="tag">Idle</span>
+              </div>
             </div>
             <div class="diag-grid">
               <div>
@@ -121,6 +125,7 @@
                 <dt>Bus sanity</dt><dd id="diag-sanity">Connect a board to run live bus diagnostics.</dd>
               </dl>
             </div>
+            <div id="pin-diag-results" class="pin-diag-grid" hidden aria-label="Pin-continuity self-test results"></div>
           </div>
 
           <div class="card">
@@ -178,6 +183,12 @@
           <div class="grid-2">
             <div class="card">
               <h2>Runtime configuration (Session v5 <code>'C'</code>)</h2>
+              <div class="preset-bar" role="group" aria-label="Quick dump presets">
+                <button type="button" class="btn-sm preset-btn" data-preset="safe">Safe 1 MHz Raw</button>
+                <button type="button" class="btn-sm preset-btn" data-preset="fast">Fast 10 MHz Raw</button>
+                <button type="button" class="btn-sm preset-btn" data-preset="ecc">Mountable ECC ON</button>
+                <button type="button" class="btn-sm preset-btn" data-preset="quad">Quad 20 MHz</button>
+              </div>
               <form id="cfg-form" class="form-grid">
                 <div class="field">
                   <label for="cfg-clock">SPI clock</label>
@@ -194,11 +205,11 @@
                 </div>
                 <div class="field">
                   <label for="cfg-batch">Batch pages</label>
-                  <input id="cfg-batch" type="number" min="1" max="64" value="8">
+                  <input id="cfg-batch" type="number" min="1" max="64" value="8" required>
                 </div>
                 <div class="field">
                   <label for="cfg-retries">Max retries</label>
-                  <input id="cfg-retries" type="number" min="0" max="100" value="3">
+                  <input id="cfg-retries" type="number" min="0" max="100" value="3" required>
                 </div>
                 <div class="field">
                   <label for="dump-copies">Multi-dump passes</label>
@@ -229,10 +240,10 @@
               </div>
               <div class="range-row mt-sm">
                 <label class="field-compact" for="range-start">Start page
-                  <input id="range-start" type="number" min="0" value="0">
+                  <input id="range-start" type="number" min="0" value="0" class="w-num">
                 </label>
                 <label class="field-compact" for="range-count">Page count
-                  <input id="range-count" type="number" min="1" value="64">
+                  <input id="range-count" type="number" min="1" value="64" class="w-num">
                 </label>
                 <button id="btn-range" type="button" disabled>Range peek ('R')</button>
               </div>
@@ -242,6 +253,10 @@
                 <span id="dump-speed-text" class="mono muted">0.00 MB/s</span>
               </div>
               <canvas id="speed-canvas" class="spark-canvas" width="520" height="72" role="img" aria-label="Live transfer speed graph"></canvas>
+              <div class="rail-spark-row">
+                <span id="rail-history-label" class="hint">Carrier V_TGT / VBAT history (updates on refresh/power-cycle)</span>
+                <canvas id="rail-canvas" class="rail-canvas" width="520" height="48" role="img" aria-label="Carrier V_TGT and VBAT voltage history"></canvas>
+              </div>
               <div class="actions mt-sm">
                 <button id="btn-dl-bin" type="button" disabled>Download .bin</button>
                 <button id="btn-dl-meta" type="button" disabled>Download .meta.json</button>
@@ -317,6 +332,14 @@
                 <span><i class="swatch sw-bbm-bad"></i>BBM bad</span>
                 <span><i class="swatch sw-erased"></i>0xFF</span>
               </div>
+            </div>
+
+            <div id="oob-map-wrap" class="oob-map-wrap" hidden>
+              <div class="card-head">
+                <span class="hint">Per-page OOB / ECC layout (click a region to jump within the current page)</span>
+                <span id="oob-map-detail" class="mono muted"></span>
+              </div>
+              <div id="oob-map" class="oob-map" role="group" aria-label="Interactive page OOB and ECC layout"></div>
             </div>
 
             <div id="hex-container" class="hex-container"></div>
@@ -471,7 +494,7 @@
                   <tr>
                     <th scope="col">Offset</th>
                     <th scope="col">Signature</th>
-                    <th scope="col">Description</th>
+                    <th scope="col">Header / Partition details</th>
                     <th scope="col">Actions</th>
                   </tr>
                 </thead>
@@ -505,7 +528,7 @@
               </search>
             </div>
             <div tabindex="0" role="region" aria-labelledby="strings-heading" class="table-wrapper mt-sm">
-              <table class="data-table">
+              <table class="data-table strings-table">
                 <thead>
                   <tr>
                     <th scope="col">Offset</th>
@@ -574,25 +597,66 @@
     <p>Drop <code>.bin</code>, <code>.meta.json</code>, or <code>.badpages.json</code> to open</p>
   </div>
 
+  <!-- Companion Bridge (WiFi TCP / Bridge Serial) Dialog -->
+  <dialog id="bridge-dialog" closedby="any" aria-labelledby="bridge-dlg-title">
+    <div class="dlg-head">
+      <h1 id="bridge-dlg-title">Connect via Companion Bridge</h1>
+      <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
+    </div>
+    <p id="bridge-dlg-error" class="dlg-error" role="alert" hidden></p>
+    <p id="bridge-server-status" class="hint mb-sm">Checking local companion bridge (<code>tools/studio_server.py</code>)…</p>
+    <form id="bridge-tcp-form" class="form-grid">
+      <div class="field">
+        <label for="bridge-tcp-host">ESP32 WiFi host / IP</label>
+        <input id="bridge-tcp-host" type="text" value="esp-dumper.local" required>
+      </div>
+      <div class="field">
+        <label for="bridge-tcp-port">TCP port</label>
+        <input id="bridge-tcp-port" type="number" min="1" max="65535" value="3333" required>
+      </div>
+      <div class="actions span-2">
+        <button id="btn-bridge-tcp" class="primary" type="submit">Connect WiFi TCP</button>
+      </div>
+    </form>
+    <hr class="mt-md">
+    <form id="bridge-serial-form" class="form-grid mt-sm">
+      <div class="field span-2">
+        <label for="bridge-serial-port">Local serial port (works in Firefox / Safari too)</label>
+        <select id="bridge-serial-port">
+          <option value="">(refresh ports)</option>
+        </select>
+      </div>
+      <div class="actions span-2">
+        <button id="btn-bridge-refresh-ports" type="button">Refresh ports</button>
+        <button id="btn-bridge-serial" type="submit">Connect Bridge Serial</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- WiFi Setup Dialog -->
   <dialog id="wifi-dialog" closedby="any" aria-labelledby="wifi-dlg-title">
     <div class="dlg-head">
       <h1 id="wifi-dlg-title">Configure ESP32 WiFi</h1>
       <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
     </div>
-    <p class="hint mb-sm">Saves credentials to the ESP32's NVS over USB-Serial so you can also dump over WiFi (<code>esp-dumper.local</code>). Leave SSID blank to stay USB-only.</p>
+    <p id="wifi-dlg-error" class="dlg-error" role="alert" hidden></p>
+    <p class="hint mb-sm">Saves credentials to the ESP32's NVS over USB-Serial so you can dump over WiFi (<code>esp-dumper.local</code>). Check "Clear SSID" to switch back to USB-only.</p>
     <form id="wifi-form" class="form-grid">
       <div class="field span-2">
-        <label for="wifi-ssid">WiFi SSID</label>
-        <input id="wifi-ssid" type="text" placeholder="Leave blank for USB-only" autocomplete="off">
+        <label for="wifi-ssid">WiFi SSID (leave blank to keep existing)</label>
+        <input id="wifi-ssid" type="text" placeholder="Network name" autocomplete="off">
       </div>
       <div class="field">
-        <label for="wifi-pass">WiFi Password</label>
+        <label for="wifi-pass">WiFi Password (leave blank to keep)</label>
         <input id="wifi-pass" type="password" placeholder="Optional" autocomplete="off">
       </div>
       <div class="field">
         <label for="wifi-port">TCP Port</label>
         <input id="wifi-port" type="number" min="1" max="65535" value="3333" required>
+      </div>
+      <div class="checks-row span-2">
+        <label class="check-inline"><input id="wifi-clear-ssid" type="checkbox"><span>Clear SSID (USB-only)</span></label>
+        <label class="check-inline"><input id="wifi-clear-pass" type="checkbox"><span>Clear Password (open network)</span></label>
       </div>
       <div class="actions span-2">
         <button id="btn-wifi-save" class="primary" type="submit">Save &amp; connect WiFi</button>
@@ -606,6 +670,7 @@
       <h1 id="chip-dlg-title">Chip profile</h1>
       <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
     </div>
+    <p id="chip-dlg-error" class="dlg-error" role="alert" hidden></p>
     <dl id="chip-dlg-dl" class="kv"></dl>
     <div class="actions mt-md">
       <button id="btn-dlg-use-offline" type="button" autofocus>Use profile offline</button>
@@ -619,6 +684,7 @@
       <h1 id="carve-dlg-title">Carve binary slice</h1>
       <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
     </div>
+    <p id="carve-dlg-error" class="dlg-error" role="alert" hidden></p>
     <form id="carve-form" class="form-grid">
       <div class="field">
         <label for="carve-start">Start offset (hex or dec)</label>
