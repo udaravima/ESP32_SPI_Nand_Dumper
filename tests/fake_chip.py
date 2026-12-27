@@ -41,6 +41,8 @@ class FakeChip:
         self.bad_pages: set[int] = set()   # CRC is broken in dumps, fine in re-reads
         self.die_at: int | None = None     # drop the link before sending this page...
         self.healthy_dumps = 0             # ...once this many dumps have completed
+        self.pause_at: int | None = None   # wait for `go_on` before sending this page
+        self.go_on = threading.Event()
         self.dumps: list[dict] = []        # one entry per G/R/X, with the settings it ran at
         self.swap(name)
         self._srv = socket.create_server(("127.0.0.1", 0))
@@ -148,6 +150,8 @@ class FakeChip:
             dying = len(self.dumps) > self.healthy_dumps
             conn.sendall(self._header(len(pages)))
             for index in pages:
+                if index == self.pause_at:
+                    self.go_on.wait(10)
                 if dying and index == self.die_at:
                     return False
                 data = self.page(index)

@@ -104,8 +104,9 @@ Session v5) and 100% offline `.bin` analysis:
 | [`web/serial_client.js`](../web/serial_client.js) | Persistent WebSerial `NBIN` client (`I`/`C`/`P`/`A`/`G`/`R`/`X` w/ per-64-page re-knock, `E_BAD_RANGE` teardown) + Carrier v2.1 menu actions |
 | [`web/pinout.js`](../web/pinout.js) | Accessible inline SVGs matching Carrier v2.1 (`J2` 2×4, `J5` 1×3 UART, SOIC-8 clip, 24xx I2C) |
 | [`web/chips_catalog.json`](../web/chips_catalog.json) | Generated catalog of all 453 chips + exact 138-byte `PRF` schema v2 hex blobs. Each chip also has `listed_by`, `confirmed`, `raw_only` and `low_voltage`; `held_back` lists parts that have no blob and cannot be armed; `nand_templates` and `blob_fields` let the Add chip form build a profile without repeating the vendor logic |
-| [`web/custom_chip.js`](../web/custom_chip.js) | A person's own SPI NAND chips, without DOM: `checkChip` (same rules as `chipdb.check_flat`), `buildBlob` (fills a Python-made template), and the `db/chips/` YAML reader and writer |
+| [`web/custom_chip.js`](../web/custom_chip.js) | A person's own SPI NAND chips, without DOM: `checkChip` (same rules as `chipdb.check_flat`), `buildBlob` (fills a Python-made template), the `db/chips/` YAML reader and writer, and the share link (`shareUrl`, in step with `.github/ISSUE_TEMPLATE/share-chip.yml`) |
 | [`web/chip_form.js`](../web/chip_form.js) | The Add chip dialog: fields, messages, live size. Storage (`localStorage`, key `my-chips`) and arming are in `app.js` |
+| [`web/saved_work.js`](../web/saved_work.js) | Keeps the open dump, repair slots, bookmarks and UART log in IndexedDB. Bytes are written once per dump (`savedId`) and in the same transaction as their page list. Code that changes `dump.data` must set `dump.savedId = null`; code that changes the work must call `saveOpenWork()` in `app.js`. Small choices are in `localStorage` (`on-screen`, an allowlist) |
 | [`web/protocol.test.mjs`](../web/protocol.test.mjs) / [`analysis.test.mjs`](../web/analysis.test.mjs) | Node test runner suites verifying byte-for-byte C/Python/JS parity |
 
 ## The chip database and code generation

@@ -19,10 +19,13 @@ import {
   repairDumps,
   stripEccOob,
 } from "./analysis.js";
-import { createChipForm } from "./chip_form.js";
-import { catalogEntry, checkChip, parseYaml, toYaml } from "./custom_chip.js";
+import { createChipForm, forgetDraft } from "./chip_form.js";
+import {
+  catalogEntry, checkChip, isSameChip, parseYaml, shareProblem, shareUrl, toYaml,
+} from "./custom_chip.js";
 import { createHexView, formatOffset } from "./hexview.js";
 import { renderPinoutDiagram } from "./pinout.js";
+import { clearWork, loadWork, saveWork } from "./saved_work.js";
 import { SerialClient } from "./serial_client.js";
 
 const $ = (id) => document.getElementById(id);
@@ -70,6 +73,7 @@ const state = {
   //   healedPages, healedPageSet, meta, repair, sha256 } - badPages count from the start of the file
   dump: null,
   dumpLoadToken: 0,
+  sameChipConfirmed: null, // the restored dump that may be healed from the board connected now
   stringsDirty: true,
   triage: null,
   enrichedSigs: [],
@@ -95,6 +99,7 @@ function resetHardwareState() {
   state.info = null;
   state.cfg = null;
   state.deviceProfile = null;
+  state.sameChipConfirmed = null;
   updateCfgDirty();
   state.telemetry = {};
   state.pinDiag = null;
@@ -308,6 +313,7 @@ function selectTab(targetTab, focusTab = false) {
     }
   }
   targetTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  saveChoices();
   if (focusTab) targetTab.focus();
   if (targetTab.id === "tab-hex") {
     hexView.refresh();
@@ -588,6 +594,7 @@ function updateConnectionUi() {
   $("btn-bm-add").disabled = !hasDump;
   $("btn-bm-export").disabled = state.bookmarks.length === 0;
   $("btn-extract-strings").disabled = !hasDump;
+  $("btn-clear-work").disabled = busy;
 }
 
 function updateTelemetryUi(tel = {}, replace = false) {
@@ -938,6 +945,19 @@ function dialogChipIsReady() {
 
 $("chip-dlg-volt-ok").addEventListener("change", updateConnectionUi);
 
+function offerSharing(entry) {
+  const chip = entry && entry.mine && state.myChips.find((c) => c.name === entry.name);
+  const wanted = Boolean(chip) && !state.official.some((c) => sameName(c.name, chip.name));
+  const problem = wanted ? shareProblem(chip) : "";
+  const link = $("btn-dlg-share");
+  link.hidden = !wanted || Boolean(problem);
+  if (link.hidden) link.removeAttribute("href");
+  else link.href = shareUrl(chip);
+  $("chip-dlg-share-note").hidden = !wanted;
+  $("chip-dlg-share-note").textContent = problem
+    || "Share opens a public GitHub issue with this chip filled in. Nothing is sent until you submit it there.";
+}
+
 // `chip` is null for a held-back part, which has nothing to apply or arm.
 function showChipDialog(title, rows, chip, held = null) {
   state.dlgChip = chip;
@@ -958,6 +978,7 @@ function showChipDialog(title, rows, chip, held = null) {
   $("btn-dlg-edit").hidden = !(chip && chip.mine);
   $("btn-dlg-delete").hidden = !(chip && chip.mine);
   $("btn-dlg-delete").textContent = "Delete";
+  offerSharing(chip);
   $("chip-dlg-held-actions").hidden = !(held && held.completable);
   updateConnectionUi();
   chipDialog.showModal();
@@ -1012,6 +1033,7 @@ $("btn-dlg-use-offline").addEventListener("click", async () => {
     }
     hexView.setGeometry(g);
     updateChipSummaryUi();
+    saveOpenWork();
     if (state.dump) await refreshAllViewsForDump();
     chipDialog.close();
     setStatus(`Applied ${state.dlgChip.name} geometry and BBM rules for offline inspection.`);
@@ -1155,11 +1177,16 @@ function isUsableChip(chip) {
 
 function setMyChips(chips) {
   state.myChips = chips;
-  const clash = "The catalog now has its own chip with this name. Edit yours and give it another name.";
-  state.catalog = [...state.official, ...chips.map((chip) => catalogEntry(
-    chip, state.nandTemplates, state.blobFields,
-    state.official.some((c) => sameName(c.name, chip.name)) ? clash : "",
-  ))];
+  const clash = (chip) => {
+    const official = state.official.find((c) => sameName(c.name, chip.name));
+    if (!official) return "";
+    return isSameChip(chip, official)
+      ? "This chip is in the catalog now. Use that entry; you can delete your copy."
+      : "The catalog now has its own chip with this name. Edit yours and give it another name.";
+  };
+  state.catalog = [...state.official, ...chips.map(
+    (chip) => catalogEntry(chip, state.nandTemplates, state.blobFields, clash(chip)),
+  )];
   $("btn-chips-download").disabled = !chips.length;
   if (state.info) adoptDevice({ info: state.info });
   renderCatalogTable();
@@ -1179,6 +1206,7 @@ function loadMyChips() {
 function storeMyChips(chips) {
   const unreadable = readStoredChips().filter((chip) => !isUsableChip(chip)); // not ours to delete
   let warning = "";
+  askToKeepStorage();
   try {
     localStorage.setItem(MY_CHIPS_KEY, JSON.stringify([...unreadable, ...chips]));
   } catch {
@@ -1323,6 +1351,163 @@ $("chips-file-input").addEventListener("change", async (e) => {
   }
 });
 
+// ---- Saved work: a reload brings back what was open ----
+const openWork = { saving: false, again: false, quietly: true, off: false, timer: 0 };
+
+const hasOpenWork = () =>
+  Boolean(state.dump || state.repairSlots.length || state.uartText || state.activeProfile);
+
+function showWorkNote(text, isProblem = false) {
+  const note = $("work-note");
+  if (isProblem) note.setAttribute("role", "alert");
+  else note.removeAttribute("role");
+  note.textContent = text;
+  $("btn-clear-work").hidden = !hasOpenWork() && !isProblem;
+}
+
+// Asks the browser not to throw our data away when the disk gets full.
+let askedToKeepStorage = false; // some browsers show the person a question
+function askToKeepStorage() {
+  if (askedToKeepStorage) return;
+  askedToKeepStorage = true;
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+
+// Call this after every change to the work. Saves run one after another, never side by side.
+async function saveOpenWork({ quietly = false } = {}) {
+  clearTimeout(openWork.timer);
+  openWork.timer = 0;
+  if (openWork.off) return;
+  if (!quietly) {
+    openWork.quietly = false;
+    showWorkNote("Saving in this browser…");
+  }
+  openWork.again = true;
+  if (openWork.saving) return;
+  openWork.saving = true;
+  askToKeepStorage();
+  let note = "";
+  let failed = false;
+  while (openWork.again && !openWork.off) {
+    openWork.again = false;
+    failed = false;
+    try {
+      await saveWork(() => ({
+        dump: state.dump,
+        slots: state.repairSlots,
+        bookmarks: state.bookmarks,
+        profile: state.activeProfile && state.activeProfile.name,
+        profilePicked: state.explicitProfileOverride,
+        uartText: state.uartText,
+      }));
+      note = hasOpenWork() ? "Saved in this browser" : "";
+    } catch (err) {
+      failed = true;
+      // An older dump coming back after a reload would be worse than none.
+      await clearWork().catch(() => {});
+      const why = err.name === "QuotaExceededError" ? "there is not enough space" : err.message;
+      note = `Not saved in this browser (${why}). Download it before you close this page.`;
+    }
+  }
+  openWork.saving = false;
+  openWork.quietly = true;
+  showWorkNote(note, failed);
+}
+
+async function restoreWork() {
+  let saved;
+  try {
+    saved = await loadWork();
+  } catch (err) {
+    showWorkNote(`Your saved work could not be read (${err.message}).`, true);
+    return;
+  }
+  if (!saved || hasOpenWork()) return; // what was opened in the meantime wins
+  let shown;
+  openWork.off = true; // showing it is not a change
+  try {
+    state.activeProfile = state.catalog.find((c) => c.name === saved.profile) || null;
+    state.explicitProfileOverride = saved.profilePicked && Boolean(state.activeProfile);
+    state.bookmarks = saved.bookmarks;
+    state.repairSlots = saved.slots;
+    state.uartText = saved.uartText;
+    renderBookmarks();
+    renderRepairSlots();
+    showUartText();
+    if (saved.dump) shown = setActiveDump(saved.dump, { keepBookmarks: true });
+  } finally {
+    openWork.off = false;
+  }
+  if (!hasOpenWork()) return;
+  const when = new Date(saved.savedAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  showWorkNote(`Restored, saved ${when}`);
+  updateChipSummaryUi();
+  await shown;
+}
+
+$("btn-clear-work").addEventListener("click", async (e) => {
+  const button = e.currentTarget;
+  if (!button.dataset.sure) {
+    button.dataset.sure = "yes";
+    button.textContent = serial.connected ? "Click again to clear and disconnect" : "Click again to clear";
+    return;
+  }
+  openWork.off = true;
+  try {
+    await clearWork();
+    forgetDraft();
+    localStorage.removeItem(CHOICES_KEY);
+    location.reload(); // the simplest way to be sure nothing is left on screen
+  } catch (err) {
+    openWork.off = false;
+    setStatus(`Could not clear the saved work: ${err.message}`);
+  }
+});
+$("btn-clear-work").addEventListener("blur", (e) => {
+  delete e.currentTarget.dataset.sure;
+  e.currentTarget.textContent = "Clear saved work";
+});
+
+window.addEventListener("beforeunload", (e) => {
+  if (!openWork.off && (state.hwBusy || (openWork.saving && !openWork.quietly))) e.preventDefault();
+});
+
+// Small choices on screen. Only what is listed here is stored: never a WiFi name or
+// password, the 1.8 V confirmation, or the dump settings, which come from the board.
+const CHOICES_KEY = "on-screen";
+const CHOICES = ["db-search", "db-family", "db-resident", "dump-copies", "range-start", "range-count",
+  "hex-search-mode", "repair-strategy", "strings-filter", "strings-minlen", "uart-ts", "uart-scroll",
+  "uart-eol", "bridge-tcp-host", "bridge-tcp-port"];
+
+function saveChoices() {
+  const fields = CHOICES.map((id) => [id, $(id).type === "checkbox" ? $(id).checked : $(id).value]);
+  try {
+    localStorage.setItem(CHOICES_KEY, JSON.stringify({ tab: activeTabId(), fields: Object.fromEntries(fields) }));
+  } catch {
+    // Not stored: the page starts with its defaults next time.
+  }
+}
+
+function restoreChoices() {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem(CHOICES_KEY));
+  } catch {
+    // Not ours, or storage is blocked.
+  }
+  if (!saved || !saved.fields) return;
+  for (const id of CHOICES) {
+    const value = saved.fields[id];
+    if (typeof value === "boolean") $(id).checked = value;
+    else if (typeof value === "string") $(id).value = value;
+  }
+  selectTab(tabs.find((t) => t.id === saved.tab) || tabs[0]);
+}
+
+document.addEventListener("input", (e) => {
+  if (CHOICES.includes(e.target.id)) saveChoices();
+});
+
 // ---- Active Dump Management ----
 async function setActiveDump(dumpObj, { keepBookmarks = false } = {}) {
   dumpObj.startPage = dumpObj.startPage || 0;
@@ -1365,6 +1550,7 @@ function badPagesText(dump) {
 async function refreshAllViewsForDump() {
   const dump = state.dump;
   if (!dump) return;
+  saveOpenWork();
   const token = ++state.dumpLoadToken;
   const g = activeGeom();
   hexView.setData(dump.data, g);
@@ -1539,6 +1725,7 @@ function renderBookmarks() {
       state.bookmarks.splice(i, 1);
       renderBookmarks();
       updateConnectionUi();
+      saveOpenWork();
     });
     chip.appendChild(jump);
     chip.appendChild(del);
@@ -2275,6 +2462,13 @@ $("btn-heal").addEventListener("click", async () => {
       'Add "start_page" to the .meta.json (the --start-page value used for the dump) and load it again.');
     return;
   }
+  // The board reports the chip model only, so pages of another device would fit just as well.
+  if (dump.restored && state.sameChipConfirmed !== dump) {
+    state.sameChipConfirmed = dump;
+    setStatus("This dump is from an earlier visit. Is the very same chip connected? Pages of another chip " +
+      "would spoil it. If it is the same one, click Heal again.");
+    return;
+  }
   const basePage = dump.startPage || 0;
   const relPending = [...new Set(dump.badPages)].sort((a, b) => a - b);
   const chipIndices = relPending.map((rel) => basePage + rel);
@@ -2301,6 +2495,7 @@ $("btn-heal").addEventListener("click", async () => {
           const byteOff = relIdx * g.pageSize;
           if (!ok || relIdx < 0 || byteOff + pageBytes.length > dump.data.length) return;
           dump.data.set(pageBytes, byteOff);
+          dump.savedId = null; // the saved bytes are out of date
           recoveredRel.add(relIdx);
           if (!dump.healedPageSet.has(relIdx)) {
             dump.healedPageSet.add(relIdx);
@@ -2697,6 +2892,7 @@ $("btn-bm-add").addEventListener("click", () => {
   $("bm-label").value = "";
   renderBookmarks();
   updateConnectionUi();
+  saveOpenWork();
   setStatus(`Bookmarked ${fmtHexOff(state.selectedOffset || 0)} (${label}).`);
 });
 $("btn-bm-export").addEventListener("click", () => {
@@ -2797,6 +2993,7 @@ function renderRepairSlots() {
     li.appendChild(rm);
     ul.appendChild(li);
   });
+  saveOpenWork();
   $("btn-clear-repair").disabled = state.repairSlots.length === 0;
   $("btn-run-repair").disabled = state.repairSlots.length < 2;
 }
@@ -3041,14 +3238,18 @@ function appendUartText(chunk) {
   if (state.uartText.length > UART_MAX_CHARS) {
     state.uartText = state.uartText.slice(state.uartText.length - UART_MAX_CHARS);
   }
-  if (!state.uartRaf) {
-    state.uartRaf = requestAnimationFrame(() => {
-      state.uartRaf = 0;
-      const log = $("uart-log");
-      log.textContent = state.uartText;
-      if ($("uart-scroll").checked) log.scrollTop = log.scrollHeight;
-    });
-  }
+  showUartText();
+  openWork.timer ||= setTimeout(() => saveOpenWork({ quietly: true }), 1000);
+}
+
+function showUartText() {
+  if (state.uartRaf) return;
+  state.uartRaf = requestAnimationFrame(() => {
+    state.uartRaf = 0;
+    const log = $("uart-log");
+    log.textContent = state.uartText;
+    if ($("uart-scroll").checked) log.scrollTop = log.scrollHeight;
+  });
 }
 
 $("btn-uart-enter").addEventListener("click", async () => {
@@ -3111,6 +3312,7 @@ $("btn-uart-clear").addEventListener("click", () => {
   state.uartLineStart = true;
   state.uartDec = new TextDecoder();
   $("uart-log").textContent = "";
+  saveOpenWork();
 });
 $("btn-uart-export").addEventListener("click", () => {
   downloadBlob("uart_console_log.txt", state.uartText, "text/plain");
@@ -3192,7 +3394,8 @@ if (!("serial" in navigator)) {
 renderBusDiagnostics();
 renderBookmarks();
 updateConnectionUi();
-loadCatalog();
+restoreChoices();
+loadCatalog().then(restoreWork);
 probeBridgeServer().then((info) => {
   if (info) {
     $("browser-warning").hidden = true;

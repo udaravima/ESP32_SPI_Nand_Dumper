@@ -176,6 +176,33 @@ export function toYaml(chips) {
   return `${lines.join("\n")}\n`;
 }
 
+// ---- Sharing ----
+const NEW_ISSUE = "https://github.com/udaravima/ESP32_SPI_Nand_Dumper/issues/new";
+
+// What others would need before they could check and use this chip, or "".
+export function shareProblem(chip) {
+  const missing = [];
+  if (!/^https?:\/\/\S+$/i.test(chip.datasheet)) missing.push("a datasheet link");
+  if (chip.vcc_mv === null) missing.push("a known supply voltage");
+  return missing.length ? `Choose Edit and add ${missing.join(" and ")} to share this chip.` : "";
+}
+
+// Opens .github/ISSUE_TEMPLATE/share-chip.yml with this chip filled in. No labels here:
+// GitHub answers 404 when someone without rights on the project asks for one.
+export function shareUrl(chip) {
+  return `${NEW_ISSUE}?${new URLSearchParams({
+    template: "share-chip.yml", title: `Add chip: ${chip.name}`, chip: toYaml([chip]),
+  })}`;
+}
+
+// Does this catalog entry describe the same chip? Its vendor rules may be better than ours.
+export function isSameChip(chip, entry) {
+  const id = entry.id_flags & ID_HAS_THIRD_BYTE ? entry.id : entry.id.slice(0, 2);
+  return String(id) === String(chip.id)
+    && ["page_size", "spare_size", "pages_per_block", "total_blocks", "planes", "vcc_mv"]
+      .every((key) => chip[key] === entry[key]);
+}
+
 // One value of a `key: value` line: {a: 1}, [a, b], "text", 0x2C, 64, null or a bare word.
 function parseValue(text) {
   let at = 0;

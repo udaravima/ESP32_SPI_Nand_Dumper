@@ -37,7 +37,7 @@ For installation and daily usage, see [README.md](README.md) and
 ## 4. Ordered Next Milestones
 
 1. **Carrier v2.1 silicon bring-up & real-chip benchmarks** — assemble Carrier v2.1 and run [docs/hardware-test-plan.md](docs/hardware-test-plan.md) stages 0–6 (bare `ESP32-S3 Super Mini` USB-CDC Session v5 is already verified on silicon; flash latest master to enable `[D]` pin self-test).
-2. **Bigger chip database and "Add chip" form** — approved design: [2026-12-27-chip-import-and-add-chip-design.md](docs/superpowers/specs/2026-12-27-chip-import-and-add-chip-design.md). Steps 1 (import, evidence labels, 1.8 V and raw-only guards) and 2 (the "Add chip" form, with download and load) are built. Next is step 3, a button to share a chip as a GitHub issue; until then sharing needs a pull request. Step 4 (a firmware start-up step) unlocks the common Winbond W25N parts, which are held back today.
+2. **Bigger chip database and "Add chip" form** — approved design: [2026-12-27-chip-import-and-add-chip-design.md](docs/superpowers/specs/2026-12-27-chip-import-and-add-chip-design.md). Steps 1 (import, evidence labels, 1.8 V and raw-only guards), 2 (the "Add chip" form, with download and load) and 3 (**Share on GitHub**, which fills in `.github/ISSUE_TEMPLATE/share-chip.yml`) are built. Check the share link once on GitHub after the template is on `master`: GitHub only reads it from there. Next is step 4: a firmware start-up step that unlocks the common Winbond W25N parts, which are held back today.
 3. **Cut `v4.0.0` stable release** — once physical silicon testing passes on real chips and Carrier v2.1 (Option 2 `tools/studio_server.py` is now complete!).
 4. **Begin v3.0 OpenLab Pro** — follow [docs/ROADMAP_V3_OPENLAB_PRO.md](docs/ROADMAP_V3_OPENLAB_PRO.md).
 

@@ -1,0 +1,41 @@
+# The Share button in OpenFlash Studio links here. It fills in the field with `id: chip`,
+# so keep that id and this file name in step with shareUrl() in web/custom_chip.js.
+name: Share a chip
+description: Offer an SPI NAND chip you added in OpenFlash Studio, so others can use it too.
+title: "Add chip: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is **public**. Please don't attach a dump: it can hold passwords and keys.
+  - type: textarea
+    id: chip
+    attributes:
+      label: Chip
+      description: The Studio fills this in.
+      render: yaml
+    validations:
+      required: true
+  - type: dropdown
+    id: tested
+    attributes:
+      label: Have you read a real chip with this entry?
+      options:
+        - "No, the values come from the datasheet only"
+        - "Yes, and the dump looks right"
+        - "Yes, but I am not sure the dump is right"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else?
+      description: For example the marking on the chip, or the device it came from.
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Datasheet
+      options:
+        - label: I compared the ID, sizes, planes and voltage with the linked datasheet.
+          required: true

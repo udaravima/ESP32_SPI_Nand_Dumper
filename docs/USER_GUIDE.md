@@ -263,8 +263,33 @@ port, has its own list. **Download my chips** saves them as `my-chips.yml`, and 
 chip file** reads such a file back. To use them with `dump.py`, copy the file into
 `db/chips/`; every chip then needs a datasheet link and a known voltage.
 
-There is no button to share a chip with others yet. Until there is, open a pull request
-(see `CONTRIBUTING.md`).
+To offer a chip to everyone, open **Inspect** and choose **Share on GitHub**. It opens a
+public GitHub issue with the chip filled in; nothing is sent until you submit it there, and
+you need a GitHub account. The chip must have a datasheet link and a known voltage. Your own
+copy stays. Other people get the chip after a maintainer has checked and added it.
+
+### What the Studio keeps after a reload
+
+A reload or a browser restart brings back the loaded dump with its bad pages and bookmarks,
+the repair slots, the picked chip, the UART log, the open tab, filters and page ranges, the
+bridge address, and a new chip you typed but did not save. The line under the tabs says
+**Saved in this browser** once the dump is stored.
+
+- **Not kept:** the connection, what the board reported, the device console log, the position in the
+  hex view, dump settings (they come from the
+  board), a capture that is still running (the browser asks before you leave), a repair
+  result (press *Compare & repair* again), and changes to a saved chip you did not save. WiFi names and
+  passwords are never stored.
+- **It belongs to one address.** `127.0.0.1:8765`, `localhost:8765` and `localhost:8000` each
+  have their own dump and their own chips. If everything seems to be gone, check the address.
+- **With two tabs open,** the last one that changes something is the one that comes back.
+- **Dumps stay on this computer's disk** and can hold passwords and keys. On a shared computer,
+  use **Clear saved work** when you are done, and close other Studio tabs first: an open tab
+  stores its copy again at its next change. It does not remove your own chips.
+- **Healing a restored dump** asks first whether the very same chip is connected. The board only
+  reports the chip model, so pages of another device would be accepted too.
+- If a dump doesn't fit, the line says **Not saved**, and nothing comes back after a reload.
+  Download it before you close the page.
 
 ## ECC: raw vs corrected
 
