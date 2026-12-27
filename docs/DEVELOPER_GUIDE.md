@@ -1,272 +1,222 @@
 # Developer Guide
 
-How the code is organized, how to build and test it, and how to extend it — add a
-chip, add a board, or change the wire protocol. For operating the tool, see the
-[User Guide](USER_GUIDE.md).
+How the codebase is organized, how the Session v5 wire protocol and chip
+database work, how OpenFlash Studio (`web/`) is structured, and how to build,
+test, and extend the project. For operating the tool, see the
+[User Guide](USER_GUIDE.md). For current project status and open milestones,
+see [HANDOVER.md](../HANDOVER.md).
 
 ## Contents
 
 - [Architecture](#architecture)
-- [The chip registry and code generation](#the-chip-registry-and-code-generation)
+- [OpenFlash Studio (`web/`)](#openflash-studio-web)
+- [The chip database and code generation](#the-chip-database-and-code-generation)
 - [Adding a chip](#adding-a-chip)
 - [Adding a board](#adding-a-board)
-- [The wire protocol](#the-wire-protocol)
+- [The wire protocol (Session v5)](#the-wire-protocol-session-v5)
 - [Build system](#build-system)
-- [Testing](#testing)
+- [Testing & CI](#testing--ci)
+- [Hardware designs](#hardware-designs)
 - [SPI / NAND reference](#spi--nand-reference)
 - [Design docs](#design-docs)
 
 ## Architecture
 
-The design deliberately isolates **pure logic** (no ESP-IDF/Arduino dependencies)
-so it can be unit-tested on the host, from **hardware-coupled** code that can only
-be verified on real silicon.
+The firmware isolates **pure C logic** (zero Arduino/ESP-IDF dependencies,
+unit-tested on the host) from **hardware-coupled** drivers and transport glue.
 
 ### Firmware (`src/`)
 
 | File | Responsibility | Pure? |
 |---|---|---|
-| [`nand_profile.h`](../src/nand_profile.h) / [`.cpp`](../src/nand_profile.cpp) | `active_profile_t` (the flat profile); ECC severity decode; tier 2/3 checks; `PRF` blob unpack; ID resolution; bad-block marker | ✅ host-testable |
-| `nand_profiles_generated.h` | Generated `NAND_RESIDENT[]` table from `db/` (do not edit) | ✅ data |
+| [`nand_profile.h`](../src/nand_profile.h) / [`.cpp`](../src/nand_profile.cpp) | `active_profile_t` (schema v2, 128 B); ECC decode; tier 2/3 checks; `PRF` blob unpack; ID resolution; BBM metadata | ✅ host-testable |
+| `nand_profiles_generated.h` | Generated `NAND_RESIDENT[]` table (217 resident chips from `db/`, do not edit) | ✅ data |
 | [`nand_addr.h`](../src/nand_addr.h) | `nand_row_addr()` — 32-bit row from block/page | ✅ host-testable |
-| [`dump_header.h`](../src/dump_header.h) / [`.cpp`](../src/dump_header.cpp) | 32-byte geometry header pack + CRC32 | ✅ host-testable |
+| [`dump_header.h`](../src/dump_header.h) / [`.cpp`](../src/dump_header.cpp) | 32-byte `NANDMP` v2 geometry header pack + CRC32 | ✅ host-testable |
 | [`config_store.h`](../src/config_store.h) / [`.cpp`](../src/config_store.cpp) | `nand_app_config_t`; `config_defaults()` / `config_validate()` clamp | ✅ host-testable |
-| [`config_nvs.cpp`](../src/config_nvs.cpp) | `config_load()` / `config_save()` — NVS blob via `Preferences` | ❌ hardware |
 | [`sys_info.h`](../src/sys_info.h) / [`.cpp`](../src/sys_info.cpp) | `sys_recommend_batch_pages()` — memory-aware batch sizing | ✅ host-testable |
-| [`sys_info_esp.cpp`](../src/sys_info_esp.cpp) | `sys_info_report()` / `sys_free_dma_bytes()` — runtime chip/heap query | ❌ hardware |
-| [`board_pins.h`](../src/board_pins.h) | Per-target pins + `NAND_SPI_HOST` | — macros |
-| [`nand_seq.h`](../src/nand_seq.h) / [`.cpp`](../src/nand_seq.cpp) | Read-path sequencing (PAGE READ, READ FROM CACHE, READ ID, plane-select column) over a bus callback; verified read with quad → single fallback | ✅ host-testable |
-| [`nand_driver.h`](../src/nand_driver.h) / [`.cpp`](../src/nand_driver.cpp) | SPI transactions: reset, feature regs, page read, cache read, ECC toggle, verify, quad self-test; `nand_spi_xfer` for the NOR driver | ❌ hardware |
-| [`nor_seq.h`](../src/nor_seq.h) / [`.cpp`](../src/nor_seq.cpp) | SPI NOR read sequencing (03h/6Bh, 4-byte modes, QE read-back, SFDP read) over a bus callback; same verified read as NAND | ✅ host-testable |
-| [`sfdp.h`](../src/sfdp.h) / [`.cpp`](../src/sfdp.cpp) | JESD216 SFDP/BFPT parser and profile builder for NOR chips not in the table | ✅ host-testable |
-| [`chip_detect.h`](../src/chip_detect.h) / [`.cpp`](../src/chip_detect.cpp) | Resolves the NAND and NOR views of the ID against the resident table, ambiguity across families included | ✅ host-testable |
-| [`nor_driver.h`](../src/nor_driver.h) / [`.cpp`](../src/nor_driver.cpp) | Binds `nor_seq` to the SPI bus; quad self-test | ❌ hardware |
-| [`wifi_transport.h`](../src/wifi_transport.h) / [`.cpp`](../src/wifi_transport.cpp) | WiFi connect + TCP stream | ❌ hardware |
-| [`main.cpp`](../src/main.cpp) | Boot flow, config menu, dump loop, header emission | ❌ hardware |
+| [`nand_seq.h`](../src/nand_seq.h) / [`.cpp`](../src/nand_seq.cpp) | SPI NAND read sequencer over bus callback; plane-select column; verified read + quad → single fallback | ✅ host-testable |
+| [`nor_seq.h`](../src/nor_seq.h) / [`.cpp`](../src/nor_seq.cpp) | SPI NOR read sequencer (`03h`/`6Bh`, 4-byte modes, QE check, SFDP read) | ✅ host-testable |
+| [`sfdp.h`](../src/sfdp.h) / [`.cpp`](../src/sfdp.cpp) | JESD216 SFDP/BFPT parser and profile builder | ✅ host-testable |
+| [`onfi.h`](../src/onfi.h) / [`.cpp`](../src/onfi.cpp) | ONFI 1.0 parameter page parser and CRC-16 validator | ✅ host-testable |
+| [`eeprom_seq.h`](../src/eeprom_seq.h) / [`.cpp`](../src/eeprom_seq.cpp) | I2C `24xx` and SPI `25xx`/FRAM read-only sequencer | ✅ host-testable |
+| [`mw_seq.h`](../src/mw_seq.h) / [`.cpp`](../src/mw_seq.cpp) | Microwire `93Cxx` (8-bit/16-bit, active-HIGH `CS`) read-only sequencer | ✅ host-testable |
+| [`chip_detect.h`](../src/chip_detect.h) / [`.cpp`](../src/chip_detect.cpp) | Resolves NAND/NOR views against resident table, including cross-family ambiguity | ✅ host-testable |
+| [`nand_session.h`](../src/nand_session.h) / [`.cpp`](../src/nand_session.cpp) | Session v5 command state machine (`I`/`P`/`A`/`G`/`R`/`X`/`C`) and `NRSP` framing | ✅ host-testable |
+| [`clock_cal.h`](../src/clock_cal.h) / [`.cpp`](../src/clock_cal.cpp) | SPI clock calibration ladder (`1..40 MHz`, dual-read match vs baseline) | ✅ host-testable |
+| [`dump_pipe.h`](../src/dump_pipe.h) / [`.cpp`](../src/dump_pipe.cpp) | 2-slot ping-pong ring state for overlapping SPI reads and transport writes | ✅ host-testable |
+| [`serprog.h`](../src/serprog.h) / [`.cpp`](../src/serprog.cpp) | Read-only `flashrom` `serprog` engine (`S_NAK` on write/erase/status mutations) | ✅ host-testable |
+| [`hat_ctrl.h`](../src/hat_ctrl.h) / [`.cpp`](../src/hat_ctrl.cpp) | Carrier v2.1 `V_TGT`/`VBAT` divider scaling, rail classification, and LiPo `%` helpers | ✅ host-testable |
+| [`link_transport.h`](../src/link_transport.h) | Transport-agnostic byte-stream vtable shared by WiFi TCP and USB/Serial | — interface |
+| [`board_pins.h`](../src/board_pins.h) | Per-target pinout macros (`esp32dev`, `esp32-s3-devkitc-1`, `BOARD_S3_SUPERMINI`) | — macros |
+| [`config_nvs.cpp`](../src/config_nvs.cpp) | NVS config persistence via `Preferences` | ❌ hardware |
+| [`sys_info_esp.cpp`](../src/sys_info_esp.cpp) | Runtime chip/heap/PSRAM capability reporting | ❌ hardware |
+| [`nand_driver.h`](../src/nand_driver.h) / [`.cpp`](../src/nand_driver.cpp) | ESP32 SPI master binding, feature regs, ONFI probe, shared `nand_spi_xfer` | ❌ hardware |
+| [`nor_driver.h`](../src/nor_driver.h) / [`.cpp`](../src/nor_driver.cpp) | Binds `nor_seq` to ESP32 SPI master | ❌ hardware |
+| [`eeprom_driver.h`](../src/eeprom_driver.h) / [`.cpp`](../src/eeprom_driver.cpp) | Shared-pin SPI↔I2C bus hand-over and `eeprom_seq` binding | ❌ hardware |
+| [`dump_pipe_esp.h`](../src/dump_pipe_esp.h) / [`.cpp`](../src/dump_pipe_esp.cpp) | FreeRTOS dual-core wrapper over `dump_pipe_ring_t` | ❌ hardware |
+| [`wifi_transport.h`](../src/wifi_transport.h) / [`.cpp`](../src/wifi_transport.cpp) | WiFi connect, mDNS (`esp-dumper.local`), TCP server with bounded full-write loop | ❌ hardware |
+| [`serial_transport.h`](../src/serial_transport.h) / [`.cpp`](../src/serial_transport.cpp) | Binary `Serial` transport (`NBIN`/`SERP`) | ❌ hardware |
+| [`hat_ctrl_esp.h`](../src/hat_ctrl_esp.h) / [`.cpp`](../src/hat_ctrl_esp.cpp) | Carrier v2.1 power switch, ADC reads, WS2812 RGB, piezo PWM, `GPIO0` button | ❌ hardware |
+| [`hat_oled.h`](../src/hat_oled.h) / [`.cpp`](../src/hat_oled.cpp) | Zero-dependency `SSD1306` driver on `Wire1` (`I2C1`, isolated from `Wire` `24xx`) | ❌ hardware |
+| [`main.cpp`](../src/main.cpp) | Boot flow, `config_menu()`, `serve_session()`, `NBIN`/`SERP`/`M` loop | ❌ hardware |
 
-**Boot flow** (`main.cpp` → `setup()`): bring SPI up at 1 MHz → read `9Fh` twice
-(SPI NAND view with a dummy byte, SPI NOR view after `ABh`) → `chip_detect_resident`
-in the resident table, falling back to SFDP for an unknown NOR ID → copy it into the active profile and
-pre-fill geometry (unknown chip: a manual profile) → run the menu → apply the
-profile, ECC and read mode →
-(if quad) self-test with fallback → allocate the page buffer to the real page
-size → WiFi → send the geometry header → stream pages.
+**Boot flow** (`src/main.cpp` → `setup()`): init Carrier v2.1 control/OLED (if
+`BOARD_S3_SUPERMINI`) → bring SPI up at `1 MHz` → read `9Fh` (NAND & NOR views)
+→ `chip_detect_resident()` (falling back to SFDP for unknown NOR, ONFI probe
+for NAND, or EEPROM scan when silent) → run `config_menu()` (`Select> `,
+exiting on **`[S]`**) → apply profile/ECC/mode → quad self-test → connect WiFi
++ mDNS → enter `loop()` listening for `'M'` (reopen menu), `"NBIN"` (Session v5
+over USB/Serial), `"SERP"` (`flashrom serprog`), or TCP clients.
 
 ### Host tools
 
 | File | Responsibility |
 |---|---|
-| [`dump.py`](../dump.py) | Receive the stream; `parse_header`, `recv_exact`, `write_metadata`; network flow under `main()` |
-| [`ecc_stripper.py`](../ecc_stripper.py) | `strip()` spare/OOB → main-area image, bad blocks found by the profile's marker; `load_geometry()` from the sidecar |
-| [`verify_dump.py`](../verify_dump.py) | CRC-verdict health report + CRC-aware cross-dump repair (`choose_page_sources`, `majority_bytes`) |
-| [`tools/binary_compare_fix.py`](../tools/binary_compare_fix.py) | Majority-vote repair across multiple dumps (byte-level, no CRC verdicts) |
-| [`tools/chipdb.py`](../tools/chipdb.py) | Load, validate, resolve and flatten `db/`; pack the `PRF` blob |
-| [`tools/gen_profiles.py`](../tools/gen_profiles.py) | Emit the resident C table (and, with `--golden`, the test blobs) from `db/` |
-| [`tools/chips_yml_to_db.py`](../tools/chips_yml_to_db.py) | One-shot converter from a v3 `chips.yml` |
+| [`dump.py`](../dump.py) | TCP & USB-CDC (`--serial`, `NBIN`) Session v5 receiver; `--chip` push, `--start-page`/`--pages` (`R`), `--fix-badpages` (`X`), runtime config flags (`C`) |
+| [`ecc_stripper.py`](../ecc_stripper.py) | Strips spare/OOB using sidecar or `--profile` BBM metadata |
+| [`verify_dump.py`](../verify_dump.py) | CRC-verdict health report, `--triage`, and CRC-aware cross-dump repair |
+| [`tools/binary_compare_fix.py`](../tools/binary_compare_fix.py) | Byte-level majority-vote repair across multiple dumps |
+| [`tools/check_planes.py`](../tools/check_planes.py) | Detects odd-block plane-aliasing signature on 2-plane NAND dumps |
+| [`tools/triage_dump.py`](../tools/triage_dump.py) | Fast stdlib triage: SHA-256, Shannon entropy, erased/zero `%`, plane check, 11 firmware signatures |
+| [`tools/chipdb.py`](../tools/chipdb.py) | Load, validate, resolve, flatten `db/`, and pack 138-byte `PRF` blobs |
+| [`tools/gen_profiles.py`](../tools/gen_profiles.py) | Emit `src/nand_profiles_generated.h` (and `--golden` test blobs) from `db/` |
+| [`tools/gen_web_catalog.py`](../tools/gen_web_catalog.py) | Emit `web/chips_catalog.json` (all 397 chips + `PRF` hex blobs) from `db/` |
+| [`tools/import_flashrom.py`](../tools/import_flashrom.py) | Import SPI NOR chip definitions from flashrom into `db/chips/spi-nor/flashrom-*.yml` |
+| [`tools/chips_yml_to_db.py`](../tools/chips_yml_to_db.py) | One-shot converter from legacy v3 `chips.yml` |
+| [`tools/export_jlcpcb_cpl.py`](../tools/export_jlcpcb_cpl.py) | Convert KiCad `*-pos.csv` into exact JLCPCB CPL + SMD Economic PCBA BOM/CPL pairs |
 
-The Python entry points all guard their side effects behind `if __name__ ==
-"__main__"` / `main()`, so they import cleanly for testing.
+## OpenFlash Studio (`web/`)
+
+Zero-install, zero-CDN ES-module web app serving both live WebSerial (`NBIN`
+Session v5) and 100% offline `.bin` analysis:
+
+| File | Responsibility |
+|---|---|
+| [`web/index.html`](../web/index.html) / [`styles.css`](../web/styles.css) | 6-tab responsive workbench, theme toggle, accessible `<dialog>` carver, `@container` tables |
+| [`web/app.js`](../web/app.js) | UI state, tab orchestration, O(1) hover page-health heatmap, rAF-coalesced UART console |
+| [`web/protocol.js`](../web/protocol.js) | `NANDMP` v2, `NRSP` Session v5 packers/parsers, `PEXIT00` close, Carrier v2.1 telemetry parser, 11 firmware signatures |
+| [`web/analysis.js`](../web/analysis.js) | Pure DOM-free JS ports of `ecc_stripper`, `verify_dump`, `binary_compare_fix`, `check_planes`, `triage_dump`, `carveSlice`, `findPattern` |
+| [`web/hexview.js`](../web/hexview.js) | Virtualized Hex + ASCII + Main/OOB/BBM viewer capping virtual scroll height at `8,000,000 px` for 256 MiB files |
+| [`web/serial_client.js`](../web/serial_client.js) | Persistent WebSerial `NBIN` client (`I`/`C`/`P`/`A`/`G`/`R`/`X` w/ per-64-page re-knock, `E_BAD_RANGE` teardown) + Carrier v2.1 menu actions |
+| [`web/pinout.js`](../web/pinout.js) | Accessible inline SVGs matching Carrier v2.1 (`J2` 2×4, `J5` 1×3 UART, SOIC-8 clip, 24xx I2C) |
+| [`web/chips_catalog.json`](../web/chips_catalog.json) | Generated catalog of all 397 chips + exact 138-byte `PRF` schema v2 hex blobs |
+| [`web/protocol.test.mjs`](../web/protocol.test.mjs) / [`analysis.test.mjs`](../web/analysis.test.mjs) | Node test runner suites verifying byte-for-byte C/Python/JS parity |
 
 ## The chip database and code generation
 
-[`db/`](../db/README.md) is the human-editable source of truth: families,
-vendor profiles and chips (design:
-`docs/superpowers/specs/2026-08-23-vendor-profile-architecture-design.md`).
-[`tools/chipdb.py`](../tools/chipdb.py) is the only place the layers are
-resolved; it flattens each chip into the 128-byte `active_profile_t` (schema v2)
-the device runs on. One layout serves SPI NAND and SPI NOR: a `family` byte says
-which, and the NOR tail (address width, 4-byte mode, dummy cycles, QER) is zero
-on a NAND profile (`docs/superpowers/specs/2026-10-05-spi-nor-design.md`).
-SPI NOR chips are imported from flashrom by
-[`tools/import_flashrom.py`](../tools/import_flashrom.py) into
-`db/chips/spi-nor/flashrom-*.yml`. [`tools/gen_profiles.py`](../tools/gen_profiles.py) writes every
-`resident: true` chip into `src/nand_profiles_generated.h`. It runs:
+[`db/`](../db/README.md) is the single human-editable source of truth:
+**397 validated chips** (**217 resident**): `spi-nand` (2/2), `spi-nor`
+(186/366), `i2c-eeprom` (13/13), `spi-eeprom` (16/16), flattened into the
+128-byte `active_profile_t` (schema v2) and 138-byte `PRF` push blob.
 
-- **As a PlatformIO pre-hook** — `extra_scripts = pre:tools/gen_profiles.py` in
-  `platformio.ini` regenerates the header on every build (auto-installing PyYAML
-  into PlatformIO's Python if missing). A chip that fails validation fails the
-  build.
-- **Standalone** — `python tools/gen_profiles.py`, and `--golden` for
-  `test/test_profile/golden_blobs.h`.
+Three committed artifacts are generated from `db/` (CI fails if any drift):
 
-The generated headers are committed, so a fresh clone builds even before the
-hook runs; CI fails if they drift from `db/`.
-
-**The seam that matters** is the byte layout: the Python `LAYOUT` table in
-`chipdb.py` and the C struct in `nand_profile.h` must agree. The C header
-`static_assert`s its size and key offsets, and the native golden-blob test
-unpacks the blobs Python packed and checks every field. The device re-runs the
-tier-2/3 checks (`nand_profile_check`) on the resident entry at boot.
+1. `src/nand_profiles_generated.h` — `python3 tools/gen_profiles.py` (also runs
+   automatically as a PlatformIO `pre:` script via `platformio.ini`).
+2. `test/test_profile/golden_blobs.h` — `python3 tools/gen_profiles.py --golden`.
+3. `web/chips_catalog.json` — `python3 tools/gen_web_catalog.py`.
 
 ## Adding a chip
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md) for the full walkthrough. In short: read
-the JEDEC id off the serial log, add `db/chips/<part>.yml` pointing at the right
-vendor profile, run `python3 tools/chipdb.py` and `pio run`, verify a dump, open
-a PR. The quad-enable bit, ECC decode and bad-block marker come from the profile.
+See [CONTRIBUTING.md](../CONTRIBUTING.md). In short: add `db/chips/<part>.yml`,
+run `python3 tools/chipdb.py`, regenerate all three derived files, run tests,
+and open a PR.
 
 ## Adding a board
 
-Board wiring lives in [`board_pins.h`](../src/board_pins.h), selected at compile
-time by `CONFIG_IDF_TARGET_*`. To add a target:
+1. Add a target branch in [`src/board_pins.h`](../src/board_pins.h) (avoid
+   internal flash/PSRAM, strapping, USB, and UART0 pins; use `SPI2_HOST` or
+   `SPI3_HOST`).
+2. Add an `[env:...]` block in [`platformio.ini`](../platformio.ini) and to the
+   CI matrix in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
-1. Add a `#elif defined(CONFIG_IDF_TARGET_ESP32XX)` branch with the six pins and
-   `NAND_SPI_HOST`.
-2. Add an `[env:...]` block in `platformio.ini`.
+## The wire protocol (Session v5)
 
-**Pin rules — do not violate these:** never use the SoC's own flash/PSRAM SPI
-(`SPI0`/`SPI1`). On ESP32-classic avoid GPIO6–11 (internal flash) and GPIO16/17
-on PSRAM modules. On ESP32-S3 avoid GPIO26–37 (flash/PSRAM) plus strapping
-(0/3/45/46), USB (19/20), and UART0 (43/44). Use a general-purpose GPSPI host
-(`SPI2_HOST`/`SPI3_HOST`), never `SPI0/1`. A dumper runs ≤40 MHz, so routing
-through the GPIO matrix instead of IOMUX is fine if you can't hit the IOMUX pins.
+Both WiFi TCP and USB/Serial (`NBIN` knock → `NOK!` reply) feed the same
+`nand_session` state machine ([`src/nand_session.h`](../src/nand_session.h)).
 
-## The wire protocol
-
-### Command session (v4)
-
-Each TCP connection is a short command session
-([`nand_session.h`](../src/nand_session.h)). A client may send:
-
-| Command | Payload | Reply |
+| Command | Payload | Reply / Behavior |
 |---|---|---|
-| `'I'` | none | info: session ver u8, schema ver u8, max page u32, detected ID[3] (SPI NAND view), state u8 (0 resident, 1 unknown, 2 ambiguous, 3 pushed, 4 sfdp), active profile name[24], then in session v2: SPI NOR ID view[3], active family u8 (0 NAND, 1 NOR, 2 I2C EEPROM, 3 SPI EEPROM), then in session v3: I2C ACK mask u8 (bit i = 0x50 + i), SPI EEPROM status u8. 40 bytes (v2: 38, v1: 34). State 5 is `picked` (an EEPROM named by the user) |
-| `'P'` | a 138-byte `PRF` blob (`tools/chipdb.py --blob`) | echo: name[24], page/spare/ppb/blocks u32, planes u8, expected ID[3] + id_flags, detected ID[3] (in the profile family's view; for an EEPROM the presence byte it compared, then two zeros), blob CRC32, family u8 (v2). 53 bytes (v1: 52) |
-| `'A'` | the staged blob's CRC32 (u32) | empty |
-| `'G'` | none | the 32-byte dump header and the page stream (below) |
+| `'I'` | none | `NRSP` **40 B** info: session ver (`5`), schema ver (`2`), max page u32, NAND ID[3], chip state u8 (`0` resident .. `5` picked), profile name[24], NOR ID[3], family u8, I2C ACK mask u8, SPI EEPROM status u8 |
+| `'P'` | 138 B `PRF` blob | `NRSP` **53 B** echo (staged only; fail-closed on any check or ID/presence mismatch) |
+| `'A'` | staged CRC32 u32 LE | `NRSP` empty (arms staged profile live) |
+| `'C'` | 12 B cfg + bitmask | `NRSP` **12 B** active runtime cfg (`spi_clock_hz`, `flags`, `max_retries`, `batch_pages`) |
+| `'G'` | none | 32 B `NANDMP` v2 header + CRC32-framed page stream (returns to `loop()`) |
+| `'R'` | `start u32` + `count u32` | `NANDMP` v2 header + CRC32-framed slice of pages (returns to `loop()`) |
+| `'X'` | `count u16` (`≤ 64`) + `page u32`... | `NANDMP` v2 header + sparse CRC32-framed pages (returns to `loop()`; re-knock `NBIN` per 64-page batch) |
 
-Every reply to `I`/`P`/`A`, and a refused `G`, is one frame:
-`"NRSP" | cmd u8 | status u8 | len u16 | payload | CRC32`, where `status` is a
-`nand_prf_err_t` (`0` = OK) and the CRC covers everything before it.
+**Session invariants:**
 
-A push is **fail-closed and two-phase**. `P` runs the framing, structure and
-geometry checks, then the ID cross-check against the chip the device read. Only
-then is the profile *staged*, and the device echoes it back. A serial EEPROM has no ID, so its profile is bound by presence instead: an I2C part must acknowledge at every address it occupies, a SPI part must return a plausible status register. `dump.py` compares
-the echo field by field with what it sent, and only then sends `A` with the
-blob's CRC, which makes the staged profile live. A failed push discards the
-profile and anything staged before it; an `A` with the wrong CRC disarms; a `G`
-while a pushed profile is still unarmed is refused rather than dumping on the
-old profile. A framing header the firmware doesn't understand (other magic,
-schema version or length) closes the connection, since the stream can't be
-resynced without guessing a length. A staged profile never outlives its
-connection; an armed one stays active until reboot.
+- Every `NRSP` frame is `"NRSP" | cmd u8 | status u8 | len u16 LE | payload | CRC32 LE`.
+- `'I'`/`'P'`/`'A'`/`'C'` keep `serve_session()` open (`NAND_SESS_MORE`, 30 s idle timeout).
+- `'G'`/`'R'`/`'X'` stream and return to `loop()` — except when `'R'` or `'X'` returns `E_BAD_RANGE`, which leaves `serve_session()` open (`NAND_SESS_MORE`). Clients send **`PEXIT00`** (`0x50 "EXIT00"`) to trigger `E_BAD_MAGIC` and cleanly exit back to `loop()`.
+- On USB/Serial, `"SERP"` switches into the read-only `flashrom` `serprog` loop (`src/serprog.cpp`).
 
-A bare `'G'` behaves exactly as before v4, so older clients still work. Pre-v4
-firmware ignores `'I'`; `dump.py` treats three seconds of silence as that and
-falls back to a bare `G`.
-
-### Dump stream
-
-After the client sends the `'G'` trigger, the firmware sends a **32-byte
-little-endian header**, then the page stream.
+### `NANDMP` v2 dump header (32 bytes, little-endian)
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 6 | magic `"NANDMP"` |
 | 6 | 1 | proto version (`2`) |
-| 7 | 1 | flags: bit0 ECC on, bit1 quad, bit2 verify, bit3 per-page CRC, bit4 SPI NOR (pages are 4 KiB read units, spare 0) |
-| 8 | 2 | page_size |
-| 10 | 2 | spare_size |
-| 12 | 2 | pages_per_block |
-| 14 | 2 | total_blocks |
-| 16 | 4 | total_pages |
-| 20 | 1 | mfr_id |
-| 21 | 1 | dev_id |
-| 22 | 1 | page_addr_bits |
-| 23 | 1 | reserved |
-| 24 | 4 | total_bytes |
-| 28 | 4 | CRC32 of bytes 0..27 |
+| 7 | 1 | flags: bit0 ECC on, bit1 quad, bit2 verify, bit3 per-page CRC, bit4 SPI NOR |
+| 8 / 10 / 12 / 14 | 2 ea | `page_size`, `spare_size`, `pages_per_block`, `total_blocks` |
+| 16 | 4 | `total_pages` |
+| 20 / 21 / 22 / 23 | 1 ea | `mfr_id`, `dev_id`, `page_addr_bits`, `reserved` |
+| 24 | 4 | `total_bytes` |
+| 28 | 4 | reflected CRC32 (`0xEDB88320`) of bytes `0..27` |
 
-The `flags` field reflects the **actual** run — if quad fell back to single, the
-quad bit is 0. The CRC32 is the standard reflected polynomial (`0xEDB88320`), so
-it matches Python `zlib.crc32`.
-
-**Page framing (proto v2).** With the per-page-CRC flag set (bit3, always on in
-current firmware), each page is sent as `[page_size data bytes][4-byte CRC32 of
-that data, little-endian]` in a single write. `dump.py` re-computes the CRC per
-page: on a mismatch it records the page index in a `<dump>.badpages.json` sidecar
-but **still writes the data**, so a later majority vote across dumps keeps every
-byte. This seals the ESP→PC path — a garbled or truncated page is caught and
-pinned to its index instead of passing silently as it did in the `dump2` incident.
-It does *not* catch corruption on the chip→ESP read (a CRC over garbage is still a
-valid CRC); on-die ECC and its status bits guard that half. A v1 dump — a raw,
-unframed byte stream — is still accepted by `dump.py` for backward compatibility.
-
-**The header is packed in C** ([`dump_header.cpp`](../src/dump_header.cpp)) **and
-parsed in Python** ([`dump.py`](../dump.py)). Because two implementations must
-agree byte-for-byte, [`tests/test_dump_header.py`](../tests/test_dump_header.py)
-pins the exact 32-byte image as a golden vector — this is what caught a wrong CRC
-polynomial that both sides' self-consistent tests had happily accepted. If you
-change the layout, update the C packer, the Python parser, and the golden bytes
-together.
+Each proto-v2 page frame is `[page_size data bytes][4-byte LE CRC32]`. Byte-for-byte
+parity across C (`dump_header_pack`), Python (`dump.py:parse_header`), and JS
+(`web/protocol.js:parseHeader`) is pinned against golden vectors in
+[`tests/test_dump_header.py`](../tests/test_dump_header.py) and
+[`web/protocol.test.mjs`](../web/protocol.test.mjs).
 
 ## Build system
 
-`platformio.ini` defines three environments:
+[`platformio.ini`](../platformio.ini) defines **four** environments:
 
 | Env | Purpose |
 |---|---|
-| `esp32dev` | ESP32-classic firmware |
-| `esp32-s3-devkitc-1` | ESP32-S3 firmware |
-| `native` | Host Unity tests for the pure modules |
+| `esp32dev` | ESP32-classic (`VSPI` / `SPI3_HOST`) |
+| `esp32-s3-devkitc-1` | ESP32-S3 DevKitC (`FSPI` / `SPI2_HOST`) |
+| `esp32-s3-supermini` | ESP32-S3 Super Mini `FH4R2` + Carrier v2.1 (4 MB flash, 2 MB PSRAM, native USB-CDC) |
+| `native` | Host Unity test runner (`test_build_src = yes`, pure modules filtered in `build_src_filter`) |
 
-The `native` env needs two non-obvious settings: `test_build_src = yes` (so
-`pio test` compiles `src/`), and `build_src_filter = -<*> +<nand_profile.cpp>
-+<dump_header.cpp> ...` (so only the ESP-IDF-free modules compile on the host — the
-Arduino sources would not build natively). `framework = arduino` is set per-board,
-not in `[env]`, so the native env doesn't inherit it.
-
-## Testing
+## Testing & CI
 
 ```bash
-pip install -r requirements-dev.txt   # pyyaml, pytest
-python3 -m pytest                     # host tools + wire-format cross-check
-pio test -e native                    # pure C logic, golden profile blobs, simulated NAND
+pip install -r requirements-dev.txt
+python3 tools/chipdb.py            # validate db/
+python3 -m pytest -q               # host tools, chip DB, CPL exporter, Python/JS parity
+node --test web/*.test.mjs         # OpenFlash Studio protocol & analysis tests
+pio test -e native                 # 9 Unity suites (pure, profile, sim, nor, eeprom, mw, session, serprog, tools)
+pio run -e esp32dev -e esp32-s3-devkitc-1 -e esp32-s3-supermini
 ```
 
-What each layer covers:
+GitHub Actions ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs
+`host` (`pytest` + drift check on `src/nand_profiles_generated.h`,
+`test/test_profile/golden_blobs.h`, and `web/chips_catalog.json`), `web` (Node
+22), `native` (PlatformIO Unity), and a 3-target `firmware` matrix on every PR.
 
-- **`python -m pytest`** — the generator's validation, `ecc_stripper` geometry
-  handling, `binary_compare_fix` majority vote, the wire header round-trip and
-  golden bytes, and `dump.py` header parsing / metadata.
-- **`pio test -e native`** — `nand_chip_lookup`, `nand_row_addr` (including the
-  regression test that block 1024 does not alias to row 0), and header pack/CRC.
-  `test/test_sim` runs the real read-path sequencer (`nand_seq`) against a
-  simulated multi-plane NAND (`sim_nand.h`, one cache register per plane), so
-  plane-select and addressing mistakes fail a test instead of corrupting dumps.
-  `test/test_nor` does the same for SPI NOR (`nor_seq`, the SFDP parser) against
-  `sim_nor.h`, which also fails a test on any program, erase or status write.
-- **Bench (manual, real hardware)** — SPI transactions, ECC on/off on the array,
-  the quad self-test on real wiring, WiFi, and a full end-to-end dump. These
-  cannot be unit-tested; the bench checklist is Task 14 of the implementation
-  plan (see below).
+For PCB changes, verify KiCad ERC, DRC with `--schematic-parity`, and
+`tools/export_jlcpcb_cpl.py` BOM↔CPL parity (documented in each hardware README).
 
-The approach is TDD for everything host-testable: write the failing test, watch
-it fail, implement, watch it pass. A local Python venv (e.g. under the gitignored
-`lab/`) keeps pytest off the system interpreter.
+## Hardware designs
+
+- **[ESP32-S3 Super Mini Carrier v2.1](../hardware/esp32-s3-supermini-carrier/README.md)** — active 2-layer `82 × 48 mm` design (`fab/` SI-polished in `v4.0.0-rc.3`, 56/56 BOM↔CPL parity).
+- **[ESP32-S3 Chip Hat v1.0](../hardware/esp32-chip-hat/README.md)** — reference `56 × 38 mm` DevKitC carrier.
+- **[v3.0 OpenLab Pro Roadmap](ROADMAP_V3_OPENLAB_PRO.md)** — planned 4-layer modular successor after `v4.0.0` stable.
 
 ## SPI / NAND reference
 
-**Row address:** `row = (block << page_addr_bits) | (page & (pages_per_block-1))`,
-computed as `uint32_t` — a 2 Gbit chip needs 17 bits, so the old `uint16_t`
-overflowed and aliased the upper half of the array. See
-[`nand_addr.h`](../src/nand_addr.h).
-
-**Command set (MT29F2G01):** `FFh` reset, `13h` page-read to cache, `0Bh` read
-cache (single), `6Bh` read cache (quad 1-1-4), `0Fh`/`1Fh` get/set feature,
-`9Fh` read id. Feature registers: `A0h` block lock (PROGRAM/ERASE only; reads are
-always allowed), `B0h` **configuration** (`ECC_EN` = bit 4; **no QE bit** on
-Micron), `C0h` status (`OIP`, `WEL`, `E_Fail`, `P_Fail`, and a **3-bit** ECC
-status in bits 4–6). `SET FEATURE` needs no `WRITE ENABLE`.
-
-The full datasheets are in [`datasheets/`](datasheets/) (kept local, out of git
-via a `*` ignore because of their size).
+- **Row address:** `row = (block << page_addr_bits) | (page & (pages_per_block - 1))` as `uint32_t` ([`src/nand_addr.h`](../src/nand_addr.h)).
+- **MT29F2G01 commands:** `FFh` reset, `13h` page read, `0Bh` single cache read, `6Bh` quad 1-1-4 cache read, `0Fh`/`1Fh` get/set feature (`A0h` lock, `B0h` config/`ECC_EN`, `C0h` status/3-bit `ECCS`), `9Fh` read ID.
 
 ## Design docs
 
-The reasoning behind these decisions is captured in:
-
-- Spec: [`superpowers/specs/2026-08-15-nand-dumper-generalization-design.md`](superpowers/specs/2026-08-15-nand-dumper-generalization-design.md)
-- Spec: [`superpowers/specs/2026-10-05-spi-nor-design.md`](superpowers/specs/2026-10-05-spi-nor-design.md) (SPI NOR, profile schema v2, session v2)
-- Spec: [`superpowers/specs/2026-10-05-eeprom-design.md`](superpowers/specs/2026-10-05-eeprom-design.md) (I2C/SPI serial EEPROM, I2C in the SPI clip, session v3)
-- Plan: [`superpowers/plans/2026-08-15-nand-dumper-generalization.md`](superpowers/plans/2026-08-15-nand-dumper-generalization.md) (Task 14 is the hardware bench checklist)
+- [`superpowers/specs/2026-08-15-nand-dumper-generalization-design.md`](superpowers/specs/2026-08-15-nand-dumper-generalization-design.md)
+- [`superpowers/specs/2026-08-23-vendor-profile-architecture-design.md`](superpowers/specs/2026-08-23-vendor-profile-architecture-design.md)
+- [`superpowers/specs/2026-10-05-spi-nor-design.md`](superpowers/specs/2026-10-05-spi-nor-design.md)
+- [`superpowers/specs/2026-10-05-eeprom-design.md`](superpowers/specs/2026-10-05-eeprom-design.md)
+- [`superpowers/plans/2026-08-15-nand-dumper-generalization.md`](superpowers/plans/2026-08-15-nand-dumper-generalization.md)

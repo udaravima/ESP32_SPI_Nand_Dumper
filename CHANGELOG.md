@@ -6,6 +6,37 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **OpenFlash Studio (`web/`).** Upgraded `web/` into a zero-install, zero-CDN
+  6-tab static hardware workbench for Chrome/Edge (`NBIN` Session v5 over
+  `navigator.serial`) and 100% offline `.bin` inspection, with
+  `tools/gen_web_catalog.py` exporting all 397 validated chips + 138-byte `PRF`
+  schema v2 push blobs to `web/chips_catalog.json`, virtualized 256 MiB
+  Hex/OOB/BBM viewer, O(1) hover page-health heatmap, 2-plane gauge, Shannon
+  entropy map, 11 firmware signatures + `<dialog>` carver, rAF-coalesced Target
+  UART console, Node 22 test suite (`node --test web/*.test.mjs`), and CI drift
+  checks.
+- **JLCPCB CPL & Economic SMD PCBA exporter (`tools/export_jlcpcb_cpl.py`).**
+  Converts KiCad `*-pos.csv` exports into exact JLCPCB CPL format
+  (`Designator,Mid X,Mid Y,Layer,Rotation`) plus top-side SMD Economic PCBA
+  BOM/CPL pairs, covered by `tests/test_jlcpcb_cpl.py`.
+- **v3.0 OpenLab Pro roadmap (`docs/ROADMAP_V3_OPENLAB_PRO.md`).** Captures the
+  planned 4-layer modular baseboard and snap-on pod specification gated on
+  `v4.0.0` stable.
+- **Root `HANDOVER.md`.** Concise project status, verification matrix, ordered
+  next milestones, and key engineering invariants.
+
+### Changed
+- **Comprehensive documentation & installation refresh.** Updated `README.md`,
+  `docs/QUICKSTART.md`, `docs/USER_GUIDE.md`, `docs/DEVELOPER_GUIDE.md`,
+  `docs/hardware-test-plan.md`, `CONTRIBUTING.md`, `db/README.md`, and
+  `hardware/esp32-chip-hat/README.md` with step-by-step installation (Python
+  venv, `pyserial`, PlatformIO, Linux `dialout`/`uucp` & `cdc_acm` check), all
+  3 firmware targets (`esp32dev`, `esp32-s3-devkitc-1`, `esp32-s3-supermini`
+  incl. `WP#/SIO2 = GPIO 8`), Carrier v2.1, Session v5 (`I`/`P`/`A`/`G`/`R`/`X`/`C`),
+  OpenFlash Studio, and USB-CDC/`serprog` usage. Replaced example LAN IPs with
+  `esp-dumper.local` / RFC 5737 `192.0.2.42`.
+
 ## [4.0.0-rc.3] - 2026-12-26
 
 Pre-release shipping the **SI / IPC-2221/2152 routing polish** for the ESP32-S3

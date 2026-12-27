@@ -55,7 +55,7 @@ stage 0, stage 1 and stage 3 come first and are kept small.
 
 | Item | Why | Rough cost |
 |---|---|---|
-| ESP32-classic dev board (WROOM-32, the FreeNove board in `docs/` is fine) | Runs the firmware. Start with classic; the S3 build is a separate test later. | $5 |
+| ESP32 dev board (`esp32dev`, `esp32-s3-devkitc-1`, or `esp32-s3-supermini`) | Runs the firmware. `esp32-s3-supermini` pairs with [Carrier v2.1](../hardware/esp32-s3-supermini-carrier/README.md) (adds isolated `3.3 V`/`1.8 V`, `V_TGT`/`VBAT` telemetry, ESD, OLED, buzzer, Target UART). | $3–5 |
 | SOIC-8 test clip with cable (the common "SOP8 clip" sold with CH341A kits) | Connects to 8-pin chips without soldering | $3 |
 | SOIC-8 to DIP-8 adapter boards (a few) | Lets you test a loose chip on a breadboard, which is far easier than in-circuit | $1 |
 | Short jumper wires (10 cm or less), a breadboard | Long wires cause bit flips | $2 |
@@ -106,9 +106,14 @@ bench is a hardware question, not a build question:
 ```bash
 git pull                     # on master
 python3 -m pytest -q         # host tools, chip DB, wire format
+node --test web/*.test.mjs   # OpenFlash Studio tests
 pio test -e native           # pure C logic against simulated chips
-pio run -e esp32dev          # firmware builds
+pio run -e esp32dev          # (or -e esp32-s3-devkitc-1 / -e esp32-s3-supermini)
 ```
+
+> **Linux ESP32-S3 note:** Native USB-CDC (`303a:1001`) needs `cdc_acm` to
+> create `/dev/ttyACM0`. Check `grep -rn cdc_acm /etc/modprobe.d/` and test
+> with `sudo modprobe cdc_acm`. Also verify `dialout`/`uucp` group membership.
 
 All three should pass. Note the commit (`git rev-parse --short HEAD`); you will
 put it in the report.
@@ -150,7 +155,8 @@ ESP32-classic:
 | 7 | HOLD# | WP | GPIO 21 |
 | 8 | VCC | VCC | 3V3 |
 
-(ESP32-S3: CS 10, MISO 13, WP 14, MOSI 11, CLK 12, HOLD 9.)
+(ESP32-S3 DevKitC: CS 10, MISO 13, WP 14, MOSI 11, CLK 12, HOLD 9.
+**ESP32-S3 Super Mini / Carrier v2.1:** CS 10, MISO 13, **WP 8**, MOSI 11, CLK 12, HOLD 9.)
 
 One wiring serves every chip; there is nothing to re-wire between stages.
 
@@ -214,7 +220,10 @@ wiring before anything else. Then repeat with the second vendor's chip
 **Tests:** the NOR driver, the WiFi session and `dump.py`.
 
 1. Leave the menu at its defaults: **1 MHz clock, single mode, verify ON**.
-2. Press `S`, then on the PC: `python3 dump.py --ip <ip-from-serial>`
+2. Press `S`, then on the PC pick any transport:
+   - **WiFi TCP:** `python3 dump.py --ip esp-dumper.local` (or `--ip <ip-from-serial>`)
+   - **USB-CDC (no WiFi needed — close serial monitor first):** `python3 dump.py --serial /dev/ttyACM0`
+   - **OpenFlash Studio (`web/`):** `python3 -m http.server --directory web 8000` → Chrome/Edge → **Connect USB**
 3. The file lands in `target/nor_raw_dump_<time>.bin`.
 
 **Pass, all of these:**
