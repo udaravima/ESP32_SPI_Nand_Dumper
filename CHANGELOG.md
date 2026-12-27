@@ -6,6 +6,20 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.0-rc.4] - 2026-12-27
+
+Pre-release shipping **OpenFlash Studio v2.0 (`web/`)**, the pure-stdlib
+**Companion Bridge (`tools/studio_server.py`)** for WiFi TCP (`esp-dumper.local`)
+and Bridge Serial across any browser, **live-silicon ESP32-S3 Super Mini USB-CDC
+fixes** (`4 ms` instant `NBIN` out of `config_menu()`, empty-SSID WiFi skip,
+`MISO` pulldown fix), the non-destructive **`[D]` Pin-Continuity Self-Test**,
+JLCPCB CPL & Economic SMD PCBA exports (`tools/export_jlcpcb_cpl.py`), and a
+full documentation/installation refresh. Verified on bare `ESP32-S3 Super Mini`
+silicon (`4 ms` `NBIN`, `6 ms` Session v5 `'I'`/`'C'`), across `186` pytest +
+`21/21` Node + `10/10` native Unity + 3-target firmware builds, and by an
+independent final code/security/UI review (**PASS**). Full Carrier v2.1 + real
+flash-chip silicon bring-up remains the gate for **`v4.0.0` stable**.
+
 ### Added
 - **Option 2 — OpenFlash Studio Companion Bridge (`tools/studio_server.py`).**
   Pure Python 3 standard-library HTTP + RFC 6455 binary WebSocket bridge

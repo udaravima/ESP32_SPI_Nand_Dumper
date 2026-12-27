@@ -130,7 +130,7 @@ pio device monitor -b 115200
 At boot, the menu shows the detected chip and lets you configure WiFi, clock, read mode, ECC, and Carrier v2.1 options:
 
 ```
-  ESP32 SPI Flash Dumper v4.0.0-rc.3 — Config
+  ESP32 SPI Flash Dumper v4.0.0-rc.4 — Config
   Detected: spi-nand MT29F2G01ABAGD (0x2C 0x24 0x2C)
   [1] WiFi SSID / [2] Password / [3] TCP Port
   [4] SPI Clock / [K] Auto-calibrate / [5] Read Mode / [6] Verify / [7] Max Retries
