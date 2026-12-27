@@ -2,8 +2,11 @@
 import json
 import shutil
 import subprocess
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import yaml
 
 from tools import chipdb
 
@@ -18,14 +21,15 @@ def studio(chips):
     """What the Studio makes of these chips: problems, blob and file text."""
     script = """
 import { readFileSync } from "node:fs";
-import { buildBlob, checkChip, toYaml } from "./web/custom_chip.js";
+import { buildBlob, checkChip, shareUrl, toYaml } from "./web/custom_chip.js";
 import { toHex } from "./web/protocol.js";
 const { nand_templates: t, blob_fields: f } = JSON.parse(readFileSync("web/chips_catalog.json", "utf8"));
 const chips = JSON.parse(readFileSync(0, "utf8"));
 console.log(JSON.stringify(chips.map((c) => {
   const problems = checkChip(c, t);
   const usable = !problems.length && c.vcc_mv !== null;
-  return { problems, blob: usable ? toHex(buildBlob(c, t, f)) : null, yaml: toYaml([c]) };
+  return { problems, blob: usable ? toHex(buildBlob(c, t, f)) : null, yaml: toYaml([c]),
+    share: shareUrl(c) };
 })));"""
     done = subprocess.run(["node", "--input-type=module", "-e", script], input=json.dumps(chips),
                           text=True, capture_output=True, check=True, cwd=chipdb.REPO)
@@ -82,3 +86,19 @@ def test_the_studio_refuses_every_layout_the_python_tools_refuse():
         else:
             accepted += not out["problems"]
     assert accepted > 5
+
+
+def test_a_shared_chip_reaches_the_maintainer_intact(tmp_path):
+    """The link fills in our issue form, and the text in it works in db/chips/ as it is."""
+    chip = {**GOOD, "name": 'odd "name" & 100% #1+', "vcc_mv": 1800}
+    (out,) = studio([chip])
+    link = urlsplit(out["share"])
+    assert link.netloc == "github.com" and link.path.endswith("/ESP32_SPI_Nand_Dumper/issues/new")
+    query = {key: value for key, (value,) in parse_qs(link.query, strict_parsing=True).items()}
+    template = Path(chipdb.REPO, ".github", "ISSUE_TEMPLATE", query.pop("template"))
+    form = yaml.safe_load(template.read_text("utf-8"))
+    assert chip["name"] in query.pop("title")
+    fields = {f["id"]: f for f in form["body"] if "id" in f}
+    assert set(query) <= set(fields)  # GitHub ignores a value whose field does not exist
+    flat = python_flat(query["chip"], tmp_path, chip["name"])
+    assert chipdb.pack_blob(flat).hex() == out["blob"]

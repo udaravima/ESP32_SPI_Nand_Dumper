@@ -1,6 +1,7 @@
 """Adding your own chip in OpenFlash Studio, in real Chrome against a simulated board."""
 import json
 import re
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -351,6 +352,57 @@ def test_own_chip_steps_aside_when_the_catalog_gets_one_with_its_name(page):
     expect(rows).to_have_count(2)
     rows.filter(has_text="My chip").get_by_role("button").click()
     expect(page.locator("#chip-dlg-blocked")).to_contain_text(re.compile("name", re.I))
+
+
+def test_a_chip_can_be_shared_as_a_filled_in_github_issue(page):
+    page.context.route("https://github.com/**", lambda route: route.fulfill(body="GitHub"))
+    add(page, datasheet="https://example.com/my-chip.pdf")
+    inspect(page, "MY-CHIP")
+    expect(page.locator("#chip-dlg-share-note")).to_contain_text("public")
+    with page.context.expect_page() as opened:
+        page.click("#btn-dlg-share")
+    query = parse_qs(urlsplit(opened.value.url).query)
+    assert query["title"] == ["Add chip: MY-CHIP"] and '"MY-CHIP":' in query["chip"][0]
+    assert opened.value.evaluate("window.opener") is None
+    page.reload()
+    expect(find_chip(page, "MY-CHIP")).to_contain_text("My chip")  # sharing does not take it away
+
+
+@pytest.mark.parametrize("change, missing", [
+    ({}, "datasheet link"),
+    ({"datasheet": "see page 3"}, "datasheet link"),
+    ({"datasheet": "https://example.com/a.pdf", "vcc_mv": "unknown"}, "supply voltage"),
+])
+def test_a_chip_nobody_could_check_is_not_offered_for_sharing(page, change, missing):
+    add(page, **change)
+    inspect(page, "MY-CHIP")
+    expect(page.locator("#btn-dlg-share")).to_be_hidden()
+    expect(page.locator("#chip-dlg-share-note")).to_contain_text(missing)
+
+
+def test_official_chips_are_not_offered_for_sharing(page):
+    inspect(page, "DS35Q1GA")
+    expect(page.locator("#btn-dlg-share")).to_be_hidden()
+    expect(page.locator("#chip-dlg-share-note")).to_be_hidden()
+
+
+@pytest.mark.parametrize("blocks, advice", [("1024", "delete your copy"), ("2048", "another name")])
+def test_after_a_shared_chip_is_accepted_the_studio_says_what_to_do(page, blocks, advice):
+    add(page, total_blocks=blocks, datasheet="https://example.com/my-chip.pdf")
+
+    def with_my_chip(route):
+        body = route.fetch().json()
+        like = next(c for c in body["chips"] if c["profile"] == "nand-raw")
+        body["chips"].append({**like, "name": "MY-CHIP", "aliases": [], "id": [0xC8, 0x99, 0],
+                              "id_flags": 0, "page_size": 2112, "spare_size": 64, "planes": 1,
+                              "pages_per_block": 64, "total_blocks": 1024, "vcc_mv": 3300})
+        route.fulfill(json=body)
+    page.route("**/chips_catalog.json", with_my_chip)
+    page.reload()
+    page.fill("#db-search", "MY-CHIP")
+    page.locator("#db-tbody tr", has_text="My chip").get_by_role("button").click()
+    expect(page.locator("#chip-dlg-blocked")).to_contain_text(advice)
+    expect(page.locator("#btn-dlg-share")).to_be_hidden()
 
 
 def test_two_open_tabs_do_not_overwrite_each_other(page):

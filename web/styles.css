@@ -335,6 +335,16 @@ main {
   padding: 0.75rem 1rem 2rem;
 }
 
+.open-work {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.75rem;
+}
+#work-note[role="alert"] {
+  color: var(--bad);
+  font-weight: 600;
+}
 .status-bar {
   display: flex;
   flex-wrap: wrap;
@@ -417,7 +427,7 @@ main {
 .card-head h2 { margin: 0; }
 
 /* Controls */
-button, input, select {
+button, input, select, a.button {
   font: inherit;
   color: var(--text);
   background: var(--elev);
@@ -427,12 +437,17 @@ button, input, select {
   min-block-size: 32px;
 }
 
-button {
+button, a.button {
   cursor: pointer;
   font-weight: 500;
   background: var(--surface);
 }
-button:hover:not(:disabled) {
+a.button {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+button:hover:not(:disabled), a.button:hover {
   background: var(--elev);
 }
 button.primary {

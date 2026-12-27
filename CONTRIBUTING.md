@@ -67,6 +67,14 @@ The **Add chip** form checks the values while you type and builds the entry for 
 datasheet link, choose **Download my chips**, and copy the chip from `my-chips.yml` into
 its own file under `db/chips/`. Then continue with step 4 under [Steps](#steps).
 
+No time for a pull request? Choose **Share on GitHub** in the chip's **Inspect** window. It
+opens an issue with the same text filled in.
+
+**For maintainers:** compare the values in the issue with its datasheet, copy the YAML into its
+own file under `db/chips/`, and continue with step 4. Add `confirmed:` only if the person read
+a real chip and checked the dump. Once they update, the Studio tells the person who
+shared it that their own copy is no longer needed.
+
 ## Refreshing the imported SPI NAND chips
 
 `db/chips/spi-nand/imported-*.yml` and `db/review/spi-nand.yml` are generated: do not edit

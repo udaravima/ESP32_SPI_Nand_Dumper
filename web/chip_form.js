@@ -5,8 +5,25 @@ import { checkChip, chipWarnings, describeSize, parseId } from "./custom_chip.js
 const $ = (id) => document.getElementById(id);
 const SIZES = ["main_size", "spare_size", "pages_per_block", "total_blocks"];
 const FIELDS = ["name", "id", ...SIZES, "planes", "vcc_mv", "profile", "datasheet"];
+const DRAFT_KEY = "chip-draft"; // what was typed for a new chip and not saved yet
 const input = (field) => $(`cf-${field}`);
 const idText = (id) => id.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+
+function readDraft() {
+  try {
+    return JSON.parse(localStorage.getItem(DRAFT_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function forgetDraft() {
+  try {
+    localStorage.removeItem(DRAFT_KEY);
+  } catch {
+    // Storage is blocked, so there is no draft either.
+  }
+}
 
 /**
  * @param templates     vendor rules from the catalog
@@ -19,6 +36,7 @@ export function createChipForm({ templates, nameProblem, findHeldBack, readLayou
   const dialog = $("add-chip-dialog");
   let editing = ""; // name of the saved chip this form changes, "" for a new one
   let boardReady = false;
+  let start = {}; // the chip the form was opened with
 
   const rules = Object.entries(templates).sort(([, a], [, b]) => b.raw_only - a.raw_only);
   for (const [profile, template] of rules) {
@@ -80,6 +98,17 @@ export function createChipForm({ templates, nameProblem, findHeldBack, readLayou
     $("btn-chip-save-arm").disabled = !boardReady || chip.vcc_mv === null;
   }
 
+  function keepDraft() {
+    if (editing) return; // the saved chip is still there
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(
+        Object.fromEntries(FIELDS.map((field) => [field, input(field).value])),
+      ));
+    } catch {
+      // Not stored: the form still works, it is only empty after a reload.
+    }
+  }
+
   function setSizes(sizes) {
     for (const field of SIZES) {
       input(field).value = sizes[field] ?? "";
@@ -104,6 +133,7 @@ export function createChipForm({ templates, nameProblem, findHeldBack, readLayou
       return;
     }
     const failure = await save(chip, { editing, arm });
+    if (!editing) forgetDraft();
     editing = chip.name; // saved now, so pressing Save again changes this chip
     showError(failure);
     if (!failure) dialog.close();
@@ -112,6 +142,7 @@ export function createChipForm({ templates, nameProblem, findHeldBack, readLayou
   $("add-chip-form").addEventListener("input", (e) => {
     showProblem(e.target.id.replace("cf-", ""), "");
     refresh();
+    keepDraft();
   });
   $("add-chip-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -122,9 +153,44 @@ export function createChipForm({ templates, nameProblem, findHeldBack, readLayou
     showError("");
     try {
       setSizes(await readLayout());
+      keepDraft();
     } catch (err) {
       showError(`Could not read the layout: ${err.message}`);
     }
+  });
+
+  function fillFromStart() {
+    showError("");
+    for (const field of FIELDS) showProblem(field, "");
+    input("name").value = start.name ?? "";
+    input("id").value = idText(start.id ?? []);
+    input("planes").value = start.planes ?? "";
+    input("vcc_mv").value = start.vcc_mv === null ? "unknown" : start.vcc_mv ?? "";
+    input("profile").value = start.profile ?? rules[0][0];
+    input("datasheet").value = start.datasheet ?? "";
+    setSizes({
+      ...start,
+      main_size: start.page_size && start.spare_size ? start.page_size - start.spare_size : undefined,
+    });
+  }
+
+  // Goes on with an unsaved chip, unless the form was opened for a chip with another ID.
+  function fillFromDraft() {
+    const draft = editing ? null : readDraft();
+    if (!draft) return false;
+    const known = String((start.id ?? []).slice(0, 2));
+    if (known && known !== String(parseId(String(draft.id)).slice(0, 2))) return false;
+    for (const field of FIELDS) input(field).value = draft[field] ?? "";
+    if (!input("profile").value) input("profile").value = rules[0][0];
+    refresh();
+    return true;
+  }
+
+  $("btn-chip-reset").addEventListener("click", () => {
+    forgetDraft();
+    fillFromStart();
+    $("btn-chip-reset").hidden = true;
+    input("name").focus();
   });
 
   return {
@@ -132,21 +198,14 @@ export function createChipForm({ templates, nameProblem, findHeldBack, readLayou
     open({ chip = {}, note = "", edit = false, canReadLayout = false } = {}) {
       editing = edit ? chip.name : "";
       $("add-chip-title").textContent = edit ? "Edit chip" : "Add chip";
-      $("cf-note").textContent = note;
-      $("cf-note").hidden = !note;
-      showError("");
-      for (const field of FIELDS) showProblem(field, "");
-      input("name").value = chip.name ?? "";
-      input("id").value = idText(chip.id ?? []);
-      input("planes").value = chip.planes ?? "";
-      input("vcc_mv").value = chip.vcc_mv === null ? "unknown" : chip.vcc_mv ?? "";
-      input("profile").value = chip.profile ?? rules[0][0];
-      input("datasheet").value = chip.datasheet ?? "";
       $("btn-read-layout").hidden = !canReadLayout;
-      setSizes({
-        ...chip,
-        main_size: chip.page_size && chip.spare_size ? chip.page_size - chip.spare_size : undefined,
-      });
+      start = chip;
+      fillFromStart();
+      const goesOn = fillFromDraft();
+      $("btn-chip-reset").hidden = !goesOn;
+      const text = goesOn ? `${note} You typed this earlier and did not save it.`.trim() : note;
+      $("cf-note").textContent = text;
+      $("cf-note").hidden = !text;
       dialog.showModal();
     },
     close: () => dialog.close(),

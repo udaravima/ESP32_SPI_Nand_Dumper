@@ -153,7 +153,7 @@ python3 tools/studio_server.py
 python3 -m http.server --directory web 8000
 ```
 
-Open `http://127.0.0.1:8765/` (or `http://localhost:8000/`), click **Connect USB-Serial** or **Bridge / WiFi**, and run Identify / Pin Self-Test (`[D]`) / Dump / Heal / Hex / Triage directly in the browser.
+Open `http://127.0.0.1:8765/` (or `http://localhost:8000/`; each address keeps its own chips and saved work), click **Connect USB-Serial** or **Bridge / WiFi**, and run Identify / Pin Self-Test (`[D]`) / Dump / Heal / Hex / Triage directly in the browser.
 
 **Option B — Direct USB-CDC CLI (no WiFi required):**
 

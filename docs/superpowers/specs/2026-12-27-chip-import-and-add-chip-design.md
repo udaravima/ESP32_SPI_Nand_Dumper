@@ -243,14 +243,14 @@ so we assume they power up in normal mode. Both need a real chip to settle.
 1. **Import (built, 2026-12-27):** tool, profiles, held-back list, catalog, evidence labels, ECC and voltage
    guards. Useful alone, in both the Studio and `dump.py`.
 2. **Add chip (built, 2026-12-27):** form, saving, arming, download and load.
-3. **Share:** issue link and a `.github` issue template.
+3. **Share (built, 2026-12-27):** issue link and a `.github` issue template. Sharing also
+   requires a known voltage, because `chipdb.py` refuses a chip without one.
 4. **Start-up step (firmware):** two unused bytes in the profile become "bits to set" and
    "bits to clear" in register `B0h`. Current firmware requires those bytes to be zero, so
    an old board refuses such a profile instead of making a bad dump. Releases the 8 Winbond
    and 2 Micron chips. It can be built and simulated now; proof needs a real chip.
 
-Until step 3 ships, sharing still needs a pull request. Until step 4 ships, the common Winbond
-W25N parts can be found in the list but not used.
+Until step 4 ships, the common Winbond W25N parts can be found in the list but not used.
 
 ## 11. Separate project: use the ESP32 on its own
 

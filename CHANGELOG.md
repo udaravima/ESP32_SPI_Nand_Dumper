@@ -29,6 +29,12 @@ follow [Semantic Versioning](https://semver.org/).
 - Clean `dump.py` dumps are shown as CRC-verified instead of "unverified".
 
 ### Added
+- **OpenFlash Studio keeps your work after a reload or restart:** the dump, bookmarks, repair
+  slots, picked chip, UART log, open tab, filters, and a new chip you did not save yet. It is
+  stored in your browser only. **Clear saved work** removes it. The Studio says so when a dump
+  does not fit, and asks before you leave during a capture.
+- **"Share on GitHub"** opens a filled-in issue for a chip you added. Nothing is sent until
+  you submit it there.
 - **"Add chip" form in OpenFlash Studio** for SPI NAND chips that are not in the list. It
   starts from the ID the board read, from a held-back chip, or empty. It explains mistakes
   next to the field, shows the capacity while you type, and can read the layout from a chip

@@ -64,7 +64,11 @@
       <p id="status" class="status-text" role="status" aria-live="polite">
         Ready. Connect an ESP32 over USB-Serial or load a local .bin dump to inspect offline.
       </p>
-      <span id="active-file-badge" class="mono muted">No dump loaded</span>
+      <div class="open-work">
+        <span id="active-file-badge" class="mono muted">No dump loaded</span>
+        <span id="work-note" class="hint"></span>
+        <button id="btn-clear-work" class="btn-sm" type="button" title="Remove the dump, repair slots, bookmarks and console log from this browser. Your own chips stay." hidden>Clear saved work</button>
+      </div>
     </div>
 
     <div id="browser-warning" class="banner banner-warn" hidden>
@@ -694,7 +698,9 @@
       <button id="btn-dlg-stage-arm" class="primary" type="button" disabled>Stage &amp; arm on device ('P'/'A')</button>
       <button id="btn-dlg-edit" type="button" hidden>Edit</button>
       <button id="btn-dlg-delete" type="button" hidden>Delete</button>
+      <a id="btn-dlg-share" class="button" target="_blank" rel="noopener" hidden>Share on GitHub</a>
     </div>
+    <p id="chip-dlg-share-note" class="hint mt-sm" hidden></p>
     <div id="chip-dlg-held-actions" class="actions mt-md" hidden>
       <button id="btn-dlg-complete" type="button">Complete this entry</button>
       <p class="hint">Fill in what is missing from the datasheet and use it as your own chip.</p>
@@ -709,6 +715,7 @@
     </div>
     <p id="cf-error" class="dlg-error" role="alert" hidden></p>
     <p id="cf-note" class="hint mb-sm" hidden></p>
+    <button id="btn-chip-reset" class="btn-sm mb-sm" type="button" hidden>Start again</button>
     <form id="add-chip-form" class="form-grid" novalidate>
       <div class="field" data-field="name">
         <label for="cf-name">Part name</label>
