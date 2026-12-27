@@ -143,13 +143,17 @@ Press **S** once to leave the menu and enter the serve loop (settings persist in
 
 ### 3. Extract a dump (choose one path)
 
-**Option A — OpenFlash Studio Browser UI (USB WebSerial or offline `.bin`):**
+**Option A — OpenFlash Studio Browser UI (USB WebSerial, WiFi TCP, or offline `.bin`):**
 
 ```bash
+# Recommended: Companion Bridge (enables WiFi TCP esp-dumper.local + Bridge Serial in ANY browser)
+python3 tools/studio_server.py
+
+# Or plain static server (Chrome/Edge WebSerial + offline .bin only):
 python3 -m http.server --directory web 8000
 ```
 
-Open `http://localhost:8000` in Chrome or Edge, click **Connect USB**, and run Identify / Dump / Heal / Hex / Triage directly in the browser.
+Open `http://127.0.0.1:8765/` (or `http://localhost:8000/`), click **Connect USB-Serial** or **Bridge / WiFi**, and run Identify / Pin Self-Test (`[D]`) / Dump / Heal / Hex / Triage directly in the browser.
 
 **Option B — Direct USB-CDC CLI (no WiFi required):**
 

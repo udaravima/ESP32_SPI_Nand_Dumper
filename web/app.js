@@ -10,6 +10,7 @@ import {
   extractStrings,
   findPattern,
   generateDemoDump,
+  inspectPartitions,
   markerPages,
   parseSearchBytes,
   repairDumps,
@@ -23,8 +24,9 @@ const $ = (id) => document.getElementById(id);
 
 const UART_MAX_CHARS = 500_000;
 const MAX_REPAIR_SLOTS = 5;
-
 const DEVICE_LOG_MAX = 200;
+const RAIL_HISTORY_MAX = 40;
+
 const deviceLogLines = [];
 
 function appendDeviceLog({ ts, level, text }) {
@@ -43,34 +45,77 @@ function appendDeviceLog({ ts, level, text }) {
   if (badge) badge.textContent = String(deviceLogLines.length);
 }
 
-const serial = new SerialClient({ onLog: appendDeviceLog });
 const state = {
   catalog: [],
   info: null,
   cfg: null,
   telemetry: {},
-  activeProfile: null, // chip object from catalog when selected/matched
-  dump: null,          // { name, data, geom, badPages, healedPages, meta, sha256 }
+  railHistory: [], // [{ vtgtMv, vbatMv }]
+  pinDiag: null,
+  activeProfile: null,
+  explicitProfileOverride: false,
+  dump: null, // { name, data, geom, startPage, crcVerified, badPages, badPageSet, healedPages, healedPageSet, meta, sha256 }
+  dumpLoadToken: 0,
+  stringsDirty: true,
   triage: null,
-  repairSlots: [],     // [{ name, data, badPages, geom }]
-  repairResult: null,  // output of repairDumps
+  enrichedSigs: [],
+  repairSlots: [],
+  repairResult: null,
   speedSamples: [],
   searchCursor: 0,
   selectedOffset: 0,
-  bookmarks: [],       // [{ offset, label }]
+  bookmarks: [],
   dlgChip: null,
   heatmapGrid: null,
+  hwBusy: false,
+  bridgeInfo: null, // from GET /api/status when served via tools/studio_server.py
   uartText: "",
   uartLineStart: true,
   uartRaf: 0,
+  uartDec: new TextDecoder(),
 };
 
-const dec = new TextDecoder();
 const enc = new TextEncoder();
+
+function resetHardwareState() {
+  state.info = null;
+  state.cfg = null;
+  state.telemetry = {};
+  state.pinDiag = null;
+  state.hwBusy = false;
+  const cal = $("cal-results");
+  if (cal) { cal.textContent = ""; cal.hidden = true; }
+  const pdr = $("pin-diag-results");
+  if (pdr) { pdr.textContent = ""; pdr.hidden = true; }
+  $("btn-mute").textContent = "Mute";
+  updateTelemetryUi({}, true);
+  updateChipSummaryUi();
+  updateConnectionUi();
+}
+
+const serial = new SerialClient({
+  onLog: appendDeviceLog,
+  onDisconnect: () => {
+    resetHardwareState();
+    setStatus("Hardware link disconnected.");
+  },
+});
 
 // ---- Utility helpers ----
 function setStatus(msg) {
   $("status").textContent = msg;
+}
+
+function setDialogError(id, msg = "") {
+  const el = $(id);
+  if (!el) return;
+  if (msg) {
+    el.textContent = msg;
+    el.hidden = false;
+  } else {
+    el.textContent = "";
+    el.hidden = true;
+  }
 }
 
 function fmtBytes(n) {
@@ -78,6 +123,11 @@ function fmtBytes(n) {
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(n % (1024 * 1024) === 0 ? 0 : 2)} MiB`;
   if (n >= 1024) return `${(n / 1024).toFixed(n % 1024 === 0 ? 0 : 1)} KiB`;
   return `${n} B`;
+}
+
+function fmtMhz(hz) {
+  const mhz = hz / 1e6;
+  return `${Number.isInteger(mhz) ? mhz : mhz.toFixed(2).replace(/\.?0+$/, "")} MHz`;
 }
 
 function fmtId(arr) {
@@ -103,10 +153,21 @@ function downloadBlob(filename, content, mime = "application/octet-stream") {
   a.href = url;
   a.download = filename;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function activeGeom() {
+  if (state.explicitProfileOverride && state.activeProfile) {
+    return {
+      pageSize: state.activeProfile.page_size,
+      spareSize: state.activeProfile.spare_size,
+      pagesPerBlock: state.activeProfile.pages_per_block,
+      totalBlocks: state.activeProfile.total_blocks,
+      bbm: state.activeProfile.bbm || DEFAULT_BBM,
+      oobFree: state.activeProfile.oob_free || [],
+      oobEcc: state.activeProfile.oob_ecc || [],
+    };
+  }
   if (state.dump && state.dump.geom && state.dump.geom.pageSize) {
     return {
       pageSize: state.dump.geom.pageSize,
@@ -114,6 +175,8 @@ function activeGeom() {
       pagesPerBlock: state.dump.geom.pagesPerBlock || 0,
       totalBlocks: state.dump.geom.totalBlocks || 0,
       bbm: state.dump.geom.bbm || (state.activeProfile ? state.activeProfile.bbm : DEFAULT_BBM),
+      oobFree: (state.activeProfile && state.activeProfile.oob_free) || [],
+      oobEcc: (state.activeProfile && state.activeProfile.oob_ecc) || [],
     };
   }
   if (state.activeProfile) {
@@ -123,9 +186,11 @@ function activeGeom() {
       pagesPerBlock: state.activeProfile.pages_per_block,
       totalBlocks: state.activeProfile.total_blocks,
       bbm: state.activeProfile.bbm || DEFAULT_BBM,
+      oobFree: state.activeProfile.oob_free || [],
+      oobEcc: state.activeProfile.oob_ecc || [],
     };
   }
-  return { pageSize: 0, spareSize: 0, pagesPerBlock: 0, totalBlocks: 0, bbm: DEFAULT_BBM };
+  return { pageSize: 0, spareSize: 0, pagesPerBlock: 0, totalBlocks: 0, bbm: DEFAULT_BBM, oobFree: [], oobEcc: [] };
 }
 
 function makeEl(tag, className = null, text = null) {
@@ -135,17 +200,24 @@ function makeEl(tag, className = null, text = null) {
   return node;
 }
 
-function cssVar(name, fallback) {
-  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return v || fallback;
-}
-
-// ---- Theme toggle (dark-mode-toggle pattern) ----
+// ---- Theme toggle & Canvas-safe CSS variable resolver ----
 const themeMeta = document.querySelector('meta[name="color-scheme"]');
 function getResolvedScheme() {
   const content = themeMeta.content;
   if (content === "dark" || content === "light") return content;
   return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+// Resolves `--name` to a concrete hex color (via `--name-d` / `--name-l`) so
+// Canvas 2D never receives an unresolved `light-dark(...)` string.
+function cssVar(name, fallback) {
+  const cs = getComputedStyle(document.documentElement);
+  const suffix = getResolvedScheme() === "dark" ? "-d" : "-l";
+  const concrete = cs.getPropertyValue(`${name}${suffix}`).trim();
+  if (concrete && !concrete.startsWith("light-dark(")) return concrete;
+  const raw = cs.getPropertyValue(name).trim();
+  if (raw && !raw.startsWith("light-dark(")) return raw;
+  return fallback;
 }
 
 function toggleTheme() {
@@ -174,10 +246,32 @@ window.addEventListener("storage", (e) => {
 });
 $("btn-theme").addEventListener("click", toggleTheme);
 
+// ---- HiDPI Canvas helper ----
+function prepareCanvas(canvas, defaultW, defaultH) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rect = canvas.getBoundingClientRect();
+  const cssW = rect.width > 0 ? rect.width : defaultW;
+  const cssH = rect.height > 0 ? rect.height : defaultH;
+  const targetW = Math.max(1, Math.round(cssW * dpr));
+  const targetH = Math.max(1, Math.round(cssH * dpr));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: cssW, h: cssH };
+}
+
 // ---- Accessible Tablist ----
 const tablist = $("tablist");
 const tabs = [...tablist.querySelectorAll('[role="tab"]')];
 const panels = tabs.map((t) => $(t.dataset.panel));
+
+function activeTabId() {
+  const active = tabs.find((t) => t.getAttribute("aria-selected") === "true");
+  return active ? active.id : "tab-identify";
+}
 
 function selectTab(targetTab, focusTab = false) {
   for (let i = 0; i < tabs.length; i++) {
@@ -195,12 +289,22 @@ function selectTab(targetTab, focusTab = false) {
   }
   targetTab.scrollIntoView({ block: "nearest", inline: "nearest" });
   if (focusTab) targetTab.focus();
-  if (targetTab.id === "tab-hex") hexView.refresh();
+  if (targetTab.id === "tab-hex") {
+    hexView.refresh();
+    renderOobLayoutMap();
+  }
   if (targetTab.id === "tab-dump") {
     drawSpeedGraph();
+    drawRailHistory();
     drawHeatmap();
   }
-  if (targetTab.id === "tab-triage") drawEntropyMap();
+  if (targetTab.id === "tab-triage") {
+    drawEntropyMap();
+    if (state.stringsDirty && state.dump) {
+      state.stringsDirty = false;
+      renderStringsTable();
+    }
+  }
 }
 
 tabs.forEach((tab, idx) => {
@@ -222,7 +326,6 @@ panels.forEach((panel, idx) => {
   panel.addEventListener("beforematch", () => selectTab(tabs[idx], false));
 });
 
-// Fallback horizontal scroll fades when scroll-driven animations aren't supported
 if (typeof CSS !== "undefined" && !CSS.supports("animation-timeline", "scroll()")) {
   const first = tabs[0];
   const last = tabs[tabs.length - 1];
@@ -237,9 +340,10 @@ if (typeof CSS !== "undefined" && !CSS.supports("animation-timeline", "scroll()"
 }
 
 // ---- Native Dialog setup & fallback ----
-function setupDialog(dlg) {
+function setupDialog(dlg, errId) {
   dlg.addEventListener("close", () => {
     dlg.returnValue = "";
+    if (errId) setDialogError(errId, "");
   });
   if (!("closedBy" in HTMLDialogElement.prototype)) {
     const outside = (e) => {
@@ -256,18 +360,29 @@ function setupDialog(dlg) {
 const chipDialog = $("chip-dialog");
 const carveDialog = $("carve-dialog");
 const wifiDialog = $("wifi-dialog");
-setupDialog(chipDialog);
-setupDialog(carveDialog);
-setupDialog(wifiDialog);
+const bridgeDialog = $("bridge-dialog");
+setupDialog(chipDialog, "chip-dlg-error");
+setupDialog(carveDialog, "carve-dlg-error");
+setupDialog(wifiDialog, "wifi-dlg-error");
+setupDialog(bridgeDialog, "bridge-dlg-error");
 
-// ---- Hex Viewer ----
+// ---- Hex Viewer & OOB Layout Visualizer ----
 const hexView = createHexView($("hex-container"), {
   onSelectByte: updateByteDecode,
 });
 
+function clearByteDecode() {
+  for (const id of ["dec-off", "dec-page", "dec-blk", "dec-reg", "dec-u8", "dec-u16", "dec-u32", "dec-bin"]) {
+    $(id).textContent = "—";
+  }
+}
+
 function updateByteDecode(off, val) {
   const d = state.dump ? state.dump.data : null;
-  if (!d || off < 0 || off >= d.length) return;
+  if (!d || off < 0 || off >= d.length) {
+    clearByteDecode();
+    return;
+  }
   state.selectedOffset = off;
   const g = activeGeom();
   $("dec-off").textContent = `${fmtHexOff(off)} (${off.toLocaleString()})`;
@@ -313,6 +428,67 @@ function updateByteDecode(off, val) {
   $("dec-bin").textContent = val.toString(2).padStart(8, "0");
 }
 
+function renderOobLayoutMap() {
+  const wrap = $("oob-map-wrap");
+  const bar = $("oob-map");
+  const detail = $("oob-map-detail");
+  if (!wrap || !bar) return;
+  const g = activeGeom();
+  if (!g.pageSize || !g.spareSize || g.spareSize >= g.pageSize) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  bar.textContent = "";
+  const mainSize = g.pageSize - g.spareSize;
+  const bbm = g.bbm || DEFAULT_BBM;
+
+  // Build visual segments across the page (main capped visually at 55% so spare stays clickable)
+  const segs = [{ label: `Main 0..${mainSize - 1} (${mainSize} B)`, start: 0, len: mainSize, cls: "oob-seg-main", flex: 55 }];
+
+  // Partition spare bytes into BBM / ECC / User OOB
+  const spareKinds = new Array(g.spareSize).fill("free");
+  for (const [o, l] of g.oobEcc || []) {
+    for (let k = o; k < Math.min(g.spareSize, o + l); k++) spareKinds[k] = "ecc";
+  }
+  for (let k = bbm.offset; k < Math.min(g.spareSize, bbm.offset + bbm.length); k++) {
+    spareKinds[k] = "bbm";
+  }
+
+  let runStart = 0;
+  for (let i = 1; i <= g.spareSize; i++) {
+    if (i < g.spareSize && spareKinds[i] === spareKinds[runStart]) continue;
+    const kind = spareKinds[runStart];
+    const len = i - runStart;
+    const kindLabel = kind === "bbm" ? "BBM" : kind === "ecc" ? "ECC parity" : "OOB free";
+    segs.push({
+      label: `${kindLabel} spare+${runStart}..+${i - 1} (${len} B)`,
+      start: mainSize + runStart,
+      len,
+      cls: kind === "bbm" ? "oob-seg-bbm" : kind === "ecc" ? "oob-seg-ecc" : "oob-seg-free",
+      flex: Math.max(2, (45 * len) / g.spareSize),
+    });
+    runStart = i;
+  }
+
+  detail.textContent = `${mainSize} B main + ${g.spareSize} B spare (BBM @ +${bbm.offset})`;
+  for (const seg of segs) {
+    const btn = makeEl("button", `oob-seg ${seg.cls}`);
+    btn.type = "button";
+    btn.style.flex = `${seg.flex} 1 0`;
+    btn.title = seg.label;
+    btn.setAttribute("aria-label", `Jump to ${seg.label}`);
+    btn.addEventListener("mouseenter", () => { detail.textContent = seg.label; });
+    btn.addEventListener("click", () => {
+      if (!state.dump) return;
+      const curPage = Math.floor((state.selectedOffset || 0) / g.pageSize);
+      const target = curPage * g.pageSize + seg.start;
+      if (target < state.dump.data.length) hexView.jumpToOffset(target);
+    });
+    bar.appendChild(btn);
+  }
+}
+
 function jumpToHexOffset(off) {
   if (!state.dump) {
     setStatus("Load or capture a dump before inspecting offsets.");
@@ -322,10 +498,23 @@ function jumpToHexOffset(off) {
   hexView.jumpToOffset(off);
 }
 
-// ---- Connection & Telemetry UI ----
+// ---- Connection, Capabilities & Busy-Lock UI ----
+async function withHwBusy(fn) {
+  state.hwBusy = true;
+  updateConnectionUi();
+  try {
+    return await fn();
+  } finally {
+    state.hwBusy = false;
+    updateConnectionUi();
+  }
+}
+
 function updateConnectionUi() {
   const connected = serial.connected;
+  const caps = serial.capabilities;
   const uart = serial.inUartBridge;
+  const busy = state.hwBusy;
   const hasDump = Boolean(state.dump);
   const hasBad = hasDump && state.dump.badPages.length > 0;
 
@@ -333,101 +522,62 @@ function updateConnectionUi() {
   if (uart) {
     pill.textContent = "UART Bridge";
     pill.className = "pill pill-uart";
+  } else if (connected && serial.transportKind === "bridge-tcp") {
+    pill.textContent = serial.transportLabel;
+    pill.className = "pill pill-wifi";
   } else if (connected) {
-    pill.textContent = "USB WebSerial";
+    pill.textContent = serial.transportLabel;
     pill.className = "pill pill-online";
   } else {
     pill.textContent = "Offline Workbench";
     pill.className = "pill pill-offline";
   }
 
+  const binDis = !caps.binarySession || uart || busy;
+  const menuDis = !caps.serialMenu || uart || busy;
+
   $("btn-connect").textContent = connected ? "Disconnect" : "Connect USB-Serial";
-  $("btn-wifi-setup").disabled = !connected || uart;
-  $("btn-log-refresh-menu").disabled = !connected || uart;
-  $("btn-power-cycle").disabled = !connected || uart;
-  $("btn-mute").disabled = !connected || uart;
-  $("btn-refresh-tel").disabled = !connected || uart;
-  $("btn-ident-refresh").disabled = !connected || uart;
-  $("btn-apply-cfg").disabled = !connected || uart;
-  $("btn-calibrate").disabled = !connected || uart;
-  $("btn-dump").disabled = !connected || uart;
-  $("btn-range").disabled = !connected || uart;
-  $("btn-heal").disabled = !connected || uart || !hasBad;
-  $("btn-dlg-stage-arm").disabled = !connected || uart || !state.dlgChip;
-  $("btn-uart-enter").disabled = !connected || uart;
+  $("btn-connect").disabled = (!("serial" in navigator) && !connected) || busy;
+  $("btn-bridge").disabled = busy;
+  $("btn-wifi-setup").disabled = menuDis;
+  $("btn-log-refresh-menu").disabled = menuDis;
+  $("btn-pin-diag").disabled = menuDis;
+  $("btn-power-cycle").disabled = menuDis;
+  $("btn-mute").disabled = menuDis;
+  $("btn-refresh-tel").disabled = menuDis;
+  $("btn-ident-refresh").disabled = binDis;
+  $("btn-apply-cfg").disabled = binDis;
+  $("btn-calibrate").disabled = menuDis;
+  $("btn-dump").disabled = binDis;
+  $("btn-range").disabled = binDis;
+  $("btn-heal").disabled = binDis || !hasBad;
+  $("btn-dlg-stage-arm").disabled = binDis || !state.dlgChip;
+  $("btn-uart-enter").disabled = menuDis;
   $("btn-uart-exit").disabled = !connected || !uart;
   $("uart-input").disabled = !uart;
   $("uart-eol").disabled = !uart;
   $("btn-uart-send").disabled = !uart;
   $("btn-uart-ctrlc").disabled = !uart;
+
+  $("btn-dl-bin").disabled = !hasDump;
+  $("btn-dl-meta").disabled = !hasDump;
+  $("btn-dl-bad").disabled = !hasBad;
+  $("btn-run-triage").disabled = !hasDump;
+  $("btn-custom-carve").disabled = !hasDump;
   $("btn-bm-add").disabled = !hasDump;
   $("btn-bm-export").disabled = state.bookmarks.length === 0;
   $("btn-extract-strings").disabled = !hasDump;
 }
 
-function renderBusDiagnostics() {
-  const grid = $("diag-i2c-grid");
-  if (!grid) return;
-  grid.textContent = "";
-  const info = state.info;
-  const tel = state.telemetry;
-  const mask = info && info.i2cAckMask != null ? info.i2cAckMask : 0;
-
-  for (let i = 0; i < 8; i++) {
-    const addr = 0x50 + i;
-    const ack = Boolean(info) && Boolean((mask >> i) & 1);
-    const cell = makeEl("div", ack ? "i2c-cell ack" : "i2c-cell", `0x${addr.toString(16).toUpperCase()}`);
-    cell.title = ack ? `Device ACK at 0x${addr.toString(16).toUpperCase()}` : "No ACK";
-    grid.appendChild(cell);
-  }
-
-  if (!info) {
-    $("diag-spi-sr").textContent = "—";
-    $("diag-max-page").textContent = "—";
-    $("diag-status-tag").textContent = "Idle";
-    $("diag-status-tag").className = "tag";
-    $("diag-sanity").textContent = "Connect a board to run live bus diagnostics.";
-    return;
-  }
-
-  const sr = info.spiEeStatus != null ? info.spiEeStatus : 0xff;
-  $("diag-spi-sr").textContent = `0x${sr.toString(16).toUpperCase().padStart(2, "0")}${sr === 0xff ? " (idle/empty)" : ""}`;
-  $("diag-max-page").textContent = info.maxPage ? `${info.maxPage} B` : "—";
-
-  const idFlatFF = info.id && info.id.every((b) => b === 0xff);
-  const idFlat00 = info.id && info.id.every((b) => b === 0x00);
-  const notes = [];
-  let level = "tag-ok";
-  let label = "Ready";
-
-  if (idFlat00) {
-    notes.push("SPI reads all 0x00 — MISO may be shorted low or target chip unpowered.");
-    level = "tag-warn";
-    label = "Check MISO";
-  } else if (idFlatFF && mask === 0 && sr === 0xff) {
-    notes.push("Clean empty bus (0xFF) — ready to attach a chip or clip.");
-  } else if (idFlatFF && mask === 0 && sr === 0x00) {
-    notes.push("SPI RDSR returned 0x00 with no chip ID — check MISO pull-up / flash latest firmware.");
-    level = "tag-warn";
-    label = "RDSR 0x00";
-  } else if (mask !== 0) {
-    notes.push(`I2C EEPROM answered (mask 0x${mask.toString(16).toUpperCase().padStart(2, "0")}). Pick the matching 24xx part.`);
-  } else {
-    notes.push(`Detected ${info.family} (${info.name || info.state}).`);
-  }
-
-  if (tel.railName && /FAULT|OFF/i.test(tel.railName)) {
-    notes.push(`Carrier rail reports ${tel.vtgtMv ?? "?"} mV (${tel.railName}) — normal on a bare Super Mini with no Carrier v2.1 PCB attached.`);
-  }
-
-  $("diag-status-tag").textContent = label;
-  $("diag-status-tag").className = `tag ${level}`;
-  $("diag-sanity").textContent = notes.join(" ");
-}
-
-function updateTelemetryUi(tel = {}) {
-  state.telemetry = { ...state.telemetry, ...tel };
+function updateTelemetryUi(tel = {}, replace = false) {
+  state.telemetry = replace ? { ...tel } : { ...state.telemetry, ...tel };
   const t = state.telemetry;
+
+  if (!replace && (t.vtgtMv != null || t.vbatMv != null)) {
+    state.railHistory.push({ vtgtMv: t.vtgtMv ?? null, vbatMv: t.vbatMv ?? null });
+    if (state.railHistory.length > RAIL_HISTORY_MAX) state.railHistory.shift();
+    drawRailHistory();
+  }
 
   const vtgtEl = $("tel-vtgt");
   if (t.vtgtMv != null) {
@@ -463,6 +613,87 @@ function updateTelemetryUi(tel = {}) {
 
   if (t.muted !== undefined) {
     $("btn-mute").textContent = t.muted ? "Unmute" : "Mute";
+  }
+}
+
+function renderBusDiagnostics() {
+  const grid = $("diag-i2c-grid");
+  if (!grid) return;
+  grid.textContent = "";
+  const info = state.info;
+  const tel = state.telemetry;
+  const mask = info && info.i2cAckMask != null ? info.i2cAckMask : 0;
+
+  for (let i = 0; i < 8; i++) {
+    const addr = 0x50 + i;
+    const ack = Boolean(info) && Boolean((mask >> i) & 1);
+    const cell = makeEl("div", ack ? "i2c-cell ack" : "i2c-cell", `0x${addr.toString(16).toUpperCase()}`);
+    cell.title = ack ? `Device ACK at 0x${addr.toString(16).toUpperCase()}` : "No ACK";
+    grid.appendChild(cell);
+  }
+
+  if (!info) {
+    $("diag-spi-sr").textContent = "—";
+    $("diag-max-page").textContent = "—";
+    $("diag-status-tag").textContent = "Idle";
+    $("diag-status-tag").className = "tag";
+    $("diag-sanity").textContent = "Connect a board to run live bus diagnostics.";
+    return;
+  }
+
+  const sr = info.spiEeStatus != null ? info.spiEeStatus : 0xff;
+  $("diag-spi-sr").textContent = `0x${sr.toString(16).toUpperCase().padStart(2, "0")}${sr === 0xff ? " (idle/empty)" : ""}`;
+  $("diag-max-page").textContent = info.maxPageSize ? `${info.maxPageSize.toLocaleString()} B` : "—";
+
+  const idFlatFF = info.id && info.id.every((b) => b === 0xff);
+  const idFlat00 = info.id && info.id.every((b) => b === 0x00);
+  const notes = [];
+  let level = "tag-ok";
+  let label = "Ready";
+
+  if (idFlat00) {
+    notes.push("SPI reads all 0x00 — MISO may be shorted low or target chip unpowered.");
+    level = "tag-warn";
+    label = "Check MISO";
+  } else if (idFlatFF && mask === 0 && sr === 0xff) {
+    notes.push("Clean empty bus (0xFF) — ready to attach a chip or clip.");
+  } else if (idFlatFF && mask === 0 && sr === 0x00) {
+    notes.push("SPI RDSR returned 0x00 with no chip ID — check MISO pull-up or flash latest firmware.");
+    level = "tag-warn";
+    label = "RDSR 0x00";
+  } else if (mask !== 0) {
+    notes.push(`I2C EEPROM answered (mask 0x${mask.toString(16).toUpperCase().padStart(2, "0")}). Pick the matching 24xx part.`);
+  } else {
+    notes.push(`Detected ${info.family} (${info.name || info.state}).`);
+  }
+
+  if (tel.railName && /FAULT|OFF/i.test(tel.railName)) {
+    notes.push(`Carrier rail reports ${tel.vtgtMv ?? "?"} mV (${tel.railName}) — expected on a bare Super Mini with no Carrier v2.1 PCB.`);
+  }
+
+  $("diag-status-tag").textContent = label;
+  $("diag-status-tag").className = `tag ${level}`;
+  $("diag-sanity").textContent = notes.join(" ");
+}
+
+function renderPinDiagResults(diag) {
+  const box = $("pin-diag-results");
+  if (!box) return;
+  box.textContent = "";
+  if (!diag || !diag.pins.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  for (const p of diag.pins) {
+    const isOk = p.state.startsWith("OK_");
+    const isWarn = p.state === "EXT_PULLUP";
+    const card = makeEl("div", `pin-diag-card ${isOk ? "st-ok" : isWarn ? "st-warn" : "st-fault"}`);
+    const head = makeEl("div", "mono", `${p.name} (GPIO${p.gpio}) · ${p.state}`);
+    const sub = makeEl("div", "hint", `PU=${p.pu} PD=${p.pd}${p.detail ? ` · ${p.detail}` : ""}`);
+    card.appendChild(head);
+    card.appendChild(sub);
+    box.appendChild(card);
   }
 }
 
@@ -502,6 +733,7 @@ function updateChipSummaryUi() {
 
   $("btn-auto-match").disabled = !info || !state.catalog.length;
   updateHexGeomBar();
+  renderOobLayoutMap();
   renderBusDiagnostics();
 }
 
@@ -513,7 +745,7 @@ function updateHexGeomBar() {
   } else {
     $("hex-geom-info").textContent = "Geometry: unknown (load a profile or .meta.json for OOB/BBM shading)";
   }
-  $("btn-strip-oob").disabled = !state.dump || !(g.pageSize > 0 && g.pagesPerBlock > 0);
+  $("btn-strip-oob").disabled = !state.dump || !(g.pageSize > 0 && g.pagesPerBlock > 0 && g.spareSize < g.pageSize);
 }
 
 // ---- Pinout selector ----
@@ -587,8 +819,7 @@ function renderCatalogTable() {
     tr.appendChild(makeEl("td", "mono", `${(chip.vcc_mv / 1000).toFixed(1)} V`));
 
     const stTd = document.createElement("td");
-    const tag = makeEl("span", chip.resident ? "tag tag-ok" : "tag", chip.resident ? "Resident" : "Pushable");
-    stTd.appendChild(tag);
+    stTd.appendChild(makeEl("span", chip.resident ? "tag tag-ok" : "tag", chip.resident ? "Resident" : "Pushable"));
     tr.appendChild(stTd);
 
     const actTd = document.createElement("td");
@@ -621,6 +852,7 @@ $("db-resident").addEventListener("change", renderCatalogTable);
 
 function openChipDialog(chip) {
   state.dlgChip = chip;
+  setDialogError("chip-dlg-error", "");
   $("chip-dlg-title").textContent = chip.name;
   const dl = $("chip-dlg-dl");
   dl.textContent = "";
@@ -643,38 +875,55 @@ function openChipDialog(chip) {
     dl.appendChild(makeEl("dt", null, k));
     dl.appendChild(makeEl("dd", "mono", v));
   }
-  $("btn-dlg-stage-arm").disabled = !serial.connected || serial.inUartBridge;
+  $("btn-dlg-stage-arm").disabled = !serial.capabilities.binarySession || serial.inUartBridge || state.hwBusy;
   chipDialog.showModal();
 }
 
-$("btn-dlg-use-offline").addEventListener("click", () => {
+$("btn-dlg-use-offline").addEventListener("click", async () => {
   if (!state.dlgChip) return;
-  state.activeProfile = state.dlgChip;
-  const g = activeGeom();
-  hexView.setGeometry(g);
-  updateChipSummaryUi();
-  if (state.dump) {
-    refreshAllViewsForDump();
+  try {
+    state.activeProfile = state.dlgChip;
+    state.explicitProfileOverride = true;
+    const g = activeGeom();
+    if (state.dump) {
+      state.dump.geom = {
+        pageSize: g.pageSize,
+        spareSize: g.spareSize,
+        pagesPerBlock: g.pagesPerBlock,
+        totalBlocks: g.totalBlocks,
+        bbm: g.bbm,
+      };
+    }
+    hexView.setGeometry(g);
+    updateChipSummaryUi();
+    if (state.dump) await refreshAllViewsForDump();
+    chipDialog.close();
+    setStatus(`Applied ${state.dlgChip.name} geometry and BBM rules for offline inspection.`);
+  } catch (err) {
+    setDialogError("chip-dlg-error", err.message);
   }
-  chipDialog.close();
-  setStatus(`Applied ${state.dlgChip.name} geometry and BBM rules for offline inspection.`);
 });
 
 $("btn-dlg-stage-arm").addEventListener("click", async () => {
   const chip = state.dlgChip;
-  if (!chip || !serial.connected) return;
+  if (!chip || !serial.capabilities.binarySession) return;
+  setDialogError("chip-dlg-error", "");
   try {
-    setStatus(`Staging & arming ${chip.name} ('P' → 'A')...`);
-    const blob = fromHex(chip.blob_hex);
-    const echo = await serial.stageAndArmProfile(blob);
-    state.activeProfile = chip;
-    const { info, cfg } = await serial.identify();
-    state.info = info;
-    if (cfg) applyCfgToForm(cfg);
-    updateChipSummaryUi();
-    chipDialog.close();
-    setStatus(`Armed ${echo.name} (${echo.pageSize} B page, ${echo.totalBlocks} blocks).`);
+    await withHwBusy(async () => {
+      setStatus(`Staging & arming ${chip.name} ('P' → 'A')...`);
+      const blob = fromHex(chip.blob_hex);
+      const echo = await serial.stageAndArmProfile(blob);
+      state.activeProfile = chip;
+      state.explicitProfileOverride = false;
+      const { info, cfg } = await serial.identify();
+      state.info = info;
+      if (cfg) applyCfgToForm(cfg);
+      updateChipSummaryUi();
+      chipDialog.close();
+      setStatus(`Armed ${echo.name} (${echo.pageSize} B page, ${echo.totalBlocks} blocks).`);
+    });
   } catch (err) {
+    setDialogError("chip-dlg-error", `Stage/arm failed: ${err.message}`);
     setStatus(`Stage/arm failed: ${err.message}`);
   }
 });
@@ -682,29 +931,52 @@ $("btn-dlg-stage-arm").addEventListener("click", async () => {
 $("btn-auto-match").addEventListener("click", () => {
   if (!state.info || !state.catalog.length) return;
   const info = state.info;
-  const match = state.catalog.find((c) => {
-    if (!c.id) return false;
-    const id = c.family === "spi-nor" ? (info.norId || info.id) : info.id;
-    return c.family === info.family && c.id[0] === id[0] && c.id[1] === id[1];
-  });
-  if (match) {
-    openChipDialog(match);
+  const matchChip = (c, fam, id) => {
+    if (!c.id || c.family !== fam) return false;
+    if (c.id[0] !== id[0] || c.id[1] !== id[1]) return false;
+    if ((c.id_flags & 1) && c.id[2] !== id[2]) return false;
+    return true;
+  };
+  let matches = [];
+  if (info.state === "unknown") {
+    const nandMatches = state.catalog.filter((c) => matchChip(c, "spi-nand", info.id));
+    const norMatches = info.norId ? state.catalog.filter((c) => matchChip(c, "spi-nor", info.norId)) : [];
+    matches = [...nandMatches, ...norMatches];
   } else {
-    setStatus(`No exact catalog match for ${info.family} ${fmtId(info.id)}.`);
+    const id = info.family === "spi-nor" ? (info.norId || info.id) : info.id;
+    matches = state.catalog.filter((c) => matchChip(c, info.family, id));
+  }
+
+  if (matches.length === 1) {
+    openChipDialog(matches[0]);
+  } else if (matches.length > 1) {
+    const sample = matches[0];
+    const idStr = sample.id.slice(0, sample.id_flags & 1 ? 3 : 2).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    $("db-family").value = sample.family;
+    $("db-search").value = idStr;
+    renderCatalogTable();
+    setStatus(`${matches.length} catalog chips share ID ${idStr.toUpperCase()} — pick your exact part below.`);
+  } else {
+    setStatus(`No exact catalog match for NAND ${fmtId(info.id)} / NOR ${fmtId(info.norId)}.`);
   }
 });
 
 // ---- Active Dump Management ----
-async function setActiveDump(dumpObj) {
-  dumpObj.badPageSet = new Set(dumpObj.badPages || []);
+async function setActiveDump(dumpObj, { keepBookmarks = false } = {}) {
+  dumpObj.startPage = dumpObj.startPage || 0;
+  dumpObj.badPages = dumpObj.badPages || [];
+  dumpObj.badPageSet = new Set(dumpObj.badPages);
+  dumpObj.healedPages = dumpObj.healedPages || [];
+  dumpObj.healedPageSet = new Set(dumpObj.healedPages);
   state.dump = dumpObj;
   state.searchCursor = 0;
+  state.selectedOffset = 0;
+  state.stringsDirty = true;
+  if (!keepBookmarks) {
+    state.bookmarks = [];
+    renderBookmarks();
+  }
   $("active-file-badge").textContent = `${dumpObj.name} (${fmtBytes(dumpObj.data.length)})`;
-  $("btn-dl-bin").disabled = false;
-  $("btn-dl-meta").disabled = false;
-  $("btn-dl-bad").disabled = !dumpObj.badPages.length;
-  $("btn-run-triage").disabled = false;
-  $("btn-custom-carve").disabled = false;
   updateConnectionUi();
   await refreshAllViewsForDump();
 }
@@ -712,12 +984,13 @@ async function setActiveDump(dumpObj) {
 async function refreshAllViewsForDump() {
   const dump = state.dump;
   if (!dump) return;
+  const token = ++state.dumpLoadToken;
   const g = activeGeom();
   hexView.setData(dump.data, g);
   updateHexGeomBar();
+  renderOobLayoutMap();
   drawHeatmap();
 
-  // Compute SHA-256 asynchronously via WebCrypto
   let shaHex = "—";
   try {
     const digest = await crypto.subtle.digest("SHA-256", dump.data);
@@ -725,21 +998,21 @@ async function refreshAllViewsForDump() {
   } catch {
     shaHex = "(WebCrypto unavailable)";
   }
+  if (token !== state.dumpLoadToken || state.dump !== dump) return;
   dump.sha256 = shaHex;
 
-  // Run triage + 2-plane analysis
   const triage = computeTriage(dump.data, {
     pageSize: g.pageSize,
     pagesPerBlock: g.pagesPerBlock,
   });
   state.triage = triage;
+  state.enrichedSigs = inspectPartitions(dump.data, triage.signatures);
 
-  // Tab 4 integrity card
   $("ver-size").textContent = `${dump.data.length.toLocaleString()} bytes (${fmtBytes(dump.data.length)})`;
   $("ver-sha").textContent = shaHex;
   $("ver-bad").textContent = dump.badPages.length
     ? `${dump.badPages.length} (${dump.badPages.slice(0, 12).join(", ")}${dump.badPages.length > 12 ? "…" : ""})`
-    : "0 (clean / no sidecar)";
+    : dump.crcVerified ? "0 (all pages CRC OK)" : "0 (offline / no sidecar)";
 
   if (triage.planesCheck) {
     const pc = triage.planesCheck;
@@ -761,7 +1034,6 @@ async function refreshAllViewsForDump() {
     $("plane-detail").textContent = "Select a matching chip profile in Tab 1 or load a .meta.json sidecar.";
   }
 
-  // Tab 5 triage summary + signatures
   $("tri-size").textContent = fmtBytes(triage.size);
   $("tri-entropy").textContent = `${triage.overallEntropy.toFixed(3)} b/B`;
   $("tri-range").textContent = `${triage.minEntropy.toFixed(2)}..${triage.maxEntropy.toFixed(2)}`;
@@ -771,9 +1043,65 @@ async function refreshAllViewsForDump() {
   $("tri-sha").textContent = shaHex;
   $("btn-dl-triage").disabled = false;
 
-  renderSignaturesTable(triage.signatures);
-  renderStringsTable();
+  renderSignaturesTable(state.enrichedSigs);
   drawEntropyMap();
+  if (activeTabId() === "tab-triage") {
+    state.stringsDirty = false;
+    renderStringsTable();
+  } else {
+    state.stringsDirty = true;
+    $("strings-count").textContent = "Open Triage or click Extract to scan printable ASCII strings.";
+    $("strings-tbody").textContent = "";
+  }
+}
+
+function renderSignaturesTable(sigs) {
+  const tbody = $("sigs-tbody");
+  tbody.textContent = "";
+  if (!sigs.length) {
+    const tr = document.createElement("tr");
+    const td = makeEl("td", "muted", "No embedded firmware signatures detected at aligned offsets.");
+    td.colSpan = 4;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const s of sigs) {
+    const tr = document.createElement("tr");
+    tr.appendChild(makeEl("td", "mono", fmtHexOff(s.offset)));
+    tr.appendChild(makeEl("td", "mono", s.name));
+    tr.appendChild(makeEl("td", null, s.summary || s.description || ""));
+    const act = document.createElement("td");
+    const wrap = makeEl("div", "actions");
+    const jumpBtn = makeEl("button", "btn-sm", "Hex");
+    jumpBtn.type = "button";
+    jumpBtn.addEventListener("click", () => jumpToHexOffset(s.offset));
+    wrap.appendChild(jumpBtn);
+
+    if (s.exactSize && s.exactSize > 0) {
+      const fullBtn = makeEl("button", "btn-sm", `Carve full (${fmtBytes(s.exactSize)})`);
+      fullBtn.type = "button";
+      fullBtn.addEventListener("click", () => {
+        if (!state.dump) return;
+        const slice = carveSlice(state.dump.data, s.offset, s.exactSize);
+        const safe = s.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "part";
+        const fname = `${safe}_0x${s.offset.toString(16)}.bin`;
+        downloadBlob(fname, slice);
+        setStatus(`Carved exact ${slice.length.toLocaleString()} B (${s.name}) -> ${fname}.`);
+      });
+      wrap.appendChild(fullBtn);
+    }
+
+    const carveBtn = makeEl("button", "btn-sm", "Carve…");
+    carveBtn.type = "button";
+    carveBtn.addEventListener("click", () => openCarveDialog(s.offset, s.name, s.exactSize));
+    wrap.appendChild(carveBtn);
+    act.appendChild(wrap);
+    tr.appendChild(act);
+    frag.appendChild(tr);
+  }
+  tbody.appendChild(frag);
 }
 
 function renderStringsTable() {
@@ -840,74 +1168,55 @@ function renderBookmarks() {
   $("btn-bm-export").disabled = state.bookmarks.length === 0;
 }
 
-function renderSignaturesTable(sigs) {
-  const tbody = $("sigs-tbody");
-  tbody.textContent = "";
-  if (!sigs.length) {
-    const tr = document.createElement("tr");
-    const td = makeEl("td", "muted", "No embedded firmware signatures detected at aligned offsets.");
-    td.colSpan = 4;
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  for (const s of sigs) {
-    const tr = document.createElement("tr");
-    tr.appendChild(makeEl("td", "mono", fmtHexOff(s.offset)));
-    tr.appendChild(makeEl("td", "mono", s.name));
-    tr.appendChild(makeEl("td", null, s.description || ""));
-    const act = document.createElement("td");
-    const wrap = makeEl("div", "actions");
-    const jumpBtn = makeEl("button", "btn-sm", "Hex");
-    jumpBtn.type = "button";
-    jumpBtn.addEventListener("click", () => jumpToHexOffset(s.offset));
-    const carveBtn = makeEl("button", "btn-sm", "Carve");
-    carveBtn.type = "button";
-    carveBtn.addEventListener("click", () => openCarveDialog(s.offset, s.name));
-    wrap.appendChild(jumpBtn);
-    wrap.appendChild(carveBtn);
-    act.appendChild(wrap);
-    tr.appendChild(act);
-    frag.appendChild(tr);
-  }
-  tbody.appendChild(frag);
+// ---- File Loading (Quick Load + Repair Dropzone) ----
+function parseMetaGeom(meta) {
+  if (!meta || !meta.geometry) return null;
+  const g = meta.geometry;
+  const pageSize = g.page_size || g.pageSize || 0;
+  if (!pageSize) return null;
+  return {
+    pageSize,
+    spareSize: g.spare_size || g.spareSize || 0,
+    pagesPerBlock: g.pages_per_block || g.pagesPerBlock || 0,
+    totalBlocks: g.total_blocks || g.totalBlocks || 0,
+    totalPages: g.total_pages || g.totalPages || 0,
+    bbm: DEFAULT_BBM,
+  };
 }
 
-// ---- File Loading (Quick Load + Repair Dropzone) ----
 async function parseUploadedBatch(fileList) {
   const files = [...fileList];
-  const bins = files.filter((f) => !f.name.endsWith(".json"));
-  const jsons = files.filter((f) => f.name.endsWith(".json"));
+  const bins = files.filter((f) => !f.name.toLowerCase().endsWith(".json"));
+  const jsons = files.filter((f) => f.name.toLowerCase().endsWith(".json"));
   const jsonMap = new Map();
   for (const jf of jsons) {
     try {
-      jsonMap.set(jf.name, JSON.parse(await jf.text()));
+      jsonMap.set(jf.name.toLowerCase(), { origName: jf.name, obj: JSON.parse(await jf.text()) });
     } catch {
       setStatus(`Skipped malformed JSON file: ${jf.name}`);
     }
   }
 
+  const findSidecar = (binName, suffix) => {
+    const lower = binName.toLowerCase();
+    const stem = lower.replace(/\.bin$/i, "");
+    const exact = jsonMap.get(`${lower}${suffix}`) || jsonMap.get(`${stem}${suffix}`);
+    return exact ? exact.obj : null;
+  };
+
   const parsedBins = [];
   for (const bf of bins) {
     const buf = new Uint8Array(await bf.arrayBuffer());
-    const meta = jsonMap.get(`${bf.name}.meta.json`) || null;
-    const badJson = jsonMap.get(`${bf.name}.badpages.json`) || null;
-    const geom = meta && meta.geometry
-      ? {
-          pageSize: meta.geometry.page_size || meta.geometry.pageSize || 0,
-          spareSize: meta.geometry.spare_size || meta.geometry.spareSize || 0,
-          pagesPerBlock: meta.geometry.pages_per_block || meta.geometry.pagesPerBlock || 0,
-          totalBlocks: meta.geometry.total_blocks || meta.geometry.totalBlocks || 0,
-          totalPages: meta.geometry.total_pages || meta.geometry.totalPages || 0,
-          bbm: DEFAULT_BBM,
-        }
-      : null;
+    const meta = findSidecar(bf.name, ".meta.json");
+    const badJson = findSidecar(bf.name, ".badpages.json");
+    const geom = parseMetaGeom(meta);
     parsedBins.push({
       name: bf.name,
       data: buf,
       meta,
       geom,
+      startPage: meta ? Number(meta.start_page ?? meta.startPage ?? 0) || 0 : 0,
+      crcVerified: Boolean(badJson),
       badPages: badJson && Array.isArray(badJson.bad_pages) ? badJson.bad_pages : [],
       healedPages: [],
     });
@@ -917,41 +1226,54 @@ async function parseUploadedBatch(fileList) {
 
 async function loadFilesBatch(files) {
   if (!files || !files.length) return;
-  const { parsedBins, jsonMap } = await parseUploadedBatch(files);
-  if (parsedBins.length) {
-    const primary = parsedBins[0];
-    // If sidecar names a catalog profile, adopt its BBM metadata automatically
-    const profName = primary.meta && primary.meta.profile && primary.meta.profile.name;
-    if (profName) {
-      const hit = state.catalog.find((c) => c.name === profName);
-      state.activeProfile = hit || null;
-      if (hit && primary.geom) primary.geom.bbm = hit.bbm;
-    } else if (!primary.geom) {
-      // Avoid leaking a previously selected profile's OOB/BBM rules onto an unrelated dump.
-      state.activeProfile = null;
-    }
-    await setActiveDump(primary);
-    updateChipSummaryUi();
-    for (const b of parsedBins) addRepairSlot(b);
-    setStatus(`Loaded ${primary.name} (${fmtBytes(primary.data.length)}, ${primary.badPages.length} bad CRC page(s)).`);
-  } else if (state.dump && jsonMap.size) {
-    for (const [name, obj] of jsonMap) {
-      if (name.endsWith(".meta.json") && obj.geometry) {
-        state.dump.meta = obj;
-        state.dump.geom = {
-          pageSize: obj.geometry.page_size || 0,
-          spareSize: obj.geometry.spare_size || 0,
-          pagesPerBlock: obj.geometry.pages_per_block || 0,
-          totalBlocks: obj.geometry.total_blocks || 0,
-          bbm: state.activeProfile ? state.activeProfile.bbm : DEFAULT_BBM,
-        };
-      } else if (name.endsWith(".badpages.json") && Array.isArray(obj.bad_pages)) {
-        state.dump.badPages = obj.bad_pages;
-        state.dump.badPageSet = new Set(obj.bad_pages);
+  try {
+    const { parsedBins, jsonMap } = await parseUploadedBatch(files);
+    if (parsedBins.length) {
+      const primary = parsedBins[0];
+      const profName = primary.meta && primary.meta.profile && primary.meta.profile.name;
+      state.explicitProfileOverride = false;
+      if (profName) {
+        const hit = state.catalog.find((c) => c.name === profName);
+        state.activeProfile = hit || null;
+        if (hit && primary.geom) primary.geom.bbm = hit.bbm;
+      } else {
+        state.activeProfile = null;
       }
+      await setActiveDump(primary);
+      updateChipSummaryUi();
+      // Only populate Repair Slots when loading a multi-dump batch (avoid pinning single dumps in RAM).
+      if (parsedBins.length > 1) {
+        for (const b of parsedBins) addRepairSlot(b);
+      }
+      setStatus(`Loaded ${primary.name} (${fmtBytes(primary.data.length)}, ${primary.badPages.length} bad CRC page(s)).`);
+    } else if (state.dump && jsonMap.size) {
+      for (const [lowerName, { obj }] of jsonMap) {
+        if (lowerName.endsWith(".meta.json") && obj.geometry) {
+          state.dump.meta = obj;
+          const parsedGeom = parseMetaGeom(obj);
+          if (parsedGeom) state.dump.geom = parsedGeom;
+          if (obj.start_page != null || obj.startPage != null) {
+            state.dump.startPage = Number(obj.start_page ?? obj.startPage) || 0;
+          }
+          const profName = obj.profile && obj.profile.name;
+          if (profName) {
+            const hit = state.catalog.find((c) => c.name === profName);
+            state.activeProfile = hit || null;
+            if (hit && state.dump.geom) state.dump.geom.bbm = hit.bbm;
+          }
+        } else if (lowerName.endsWith(".badpages.json") && Array.isArray(obj.bad_pages)) {
+          state.dump.badPages = obj.bad_pages;
+          state.dump.badPageSet = new Set(obj.bad_pages);
+          state.dump.crcVerified = true;
+        }
+      }
+      updateChipSummaryUi();
+      updateConnectionUi();
+      await refreshAllViewsForDump();
+      setStatus("Applied sidecar metadata to active dump.");
     }
-    await refreshAllViewsForDump();
-    setStatus("Applied sidecar metadata to active dump.");
+  } catch (err) {
+    setStatus(`File load failed: ${err.message}`);
   }
 }
 
@@ -963,27 +1285,33 @@ $("file-quick-input").addEventListener("change", async (e) => {
 });
 
 $("btn-load-demo").addEventListener("click", async () => {
-  const demo = generateDemoDump();
-  state.activeProfile = null;
-  state.bookmarks = [
-    { offset: 0, label: "uImage" },
-    { offset: 16 * 2176, label: "SquashFS" },
-    { offset: 64 * 2176, label: "UBI# (BBM)" },
-  ];
-  await setActiveDump(demo);
-  renderBookmarks();
-  updateChipSummaryUi();
-  setStatus(`Loaded synthetic demo dump (${fmtBytes(demo.data.length)}, 2 bad CRC pages, 4 signatures, 1 factory BBM).`);
+  try {
+    const demo = generateDemoDump();
+    demo.crcVerified = true;
+    state.activeProfile = null;
+    state.explicitProfileOverride = false;
+    state.bookmarks = [
+      { offset: 0, label: "uImage" },
+      { offset: 16 * 2176, label: "SquashFS" },
+      { offset: 64 * 2176, label: "UBI# (BBM)" },
+    ];
+    await setActiveDump(demo, { keepBookmarks: true });
+    renderBookmarks();
+    updateChipSummaryUi();
+    setStatus(`Loaded synthetic demo dump (${fmtBytes(demo.data.length)}, 2 bad CRC pages, 4 signatures, 1 factory BBM).`);
+  } catch (err) {
+    setStatus(`Demo dump failed: ${err.message}`);
+  }
 });
 
-// ---- WebSerial Actions ----
+// ---- Hardware Actions (USB WebSerial + Companion Bridge) ----
 function ensureClockOption(hz) {
   const sel = $("cfg-clock");
   const val = String(hz);
   if (![...sel.options].some((o) => o.value === val)) {
     const opt = document.createElement("option");
     opt.value = val;
-    opt.textContent = hz >= 1e6 && hz % 1e6 === 0 ? `${hz / 1e6} MHz` : `${hz.toLocaleString()} Hz`;
+    opt.textContent = fmtMhz(hz);
     sel.appendChild(opt);
   }
   sel.value = val;
@@ -1007,70 +1335,277 @@ async function refreshDeviceInfoAndTelemetry() {
     updateTelemetryUi(serial.lastTelemetry);
   }
   updateChipSummaryUi();
-  try {
-    const { telemetry } = await serial.runMenuCommand(null, 2500);
-    updateTelemetryUi(telemetry);
-    renderBusDiagnostics();
-  } catch {
-    // Non-carrier boards or older firmware still work cleanly without menu telemetry.
+  if (serial.capabilities.serialMenu) {
+    try {
+      const { telemetry } = await serial.runMenuCommand(null, 4000);
+      updateTelemetryUi(telemetry);
+      renderBusDiagnostics();
+    } catch {
+      // Non-carrier boards or older firmware still work cleanly without menu telemetry.
+    }
   }
 }
 
 $("btn-connect").addEventListener("click", async () => {
   if (serial.connected) {
     await serial.disconnect();
-    state.info = null;
-    updateChipSummaryUi();
-    updateConnectionUi();
-    setStatus("Disconnected from USB-Serial.");
+    resetHardwareState();
+    setStatus("Disconnected from hardware link.");
     return;
   }
   try {
-    setStatus("Opening USB-Serial port at 921600 baud (auto-recovering menu/session if needed)...");
-    await serial.connect(921600);
-    updateConnectionUi();
-    await refreshDeviceInfoAndTelemetry();
-    setStatus(`Connected to ${(state.info && state.info.name) || "ESP32"} (session v${state.info.sessionVer}).`);
+    await withHwBusy(async () => {
+      setStatus("Opening USB-Serial port at 921600 baud...");
+      await serial.connect(921600);
+      updateConnectionUi();
+      await refreshDeviceInfoAndTelemetry();
+      setStatus(`Connected to ${(state.info && state.info.name) || "ESP32"} (session v${state.info.sessionVer}).`);
+    });
   } catch (err) {
     await serial.disconnect();
-    updateConnectionUi();
+    resetHardwareState();
+    if (err && err.name === "NotFoundError") {
+      setStatus("USB-Serial port selection cancelled.");
+      return;
+    }
     $("device-console-drawer").open = true;
     appendDeviceLog({ ts: new Date().toISOString().slice(11, 23), level: "error", text: err.message });
     setStatus(`Connection failed: ${err.message} (see Device console log below)`);
   }
 });
 
+// ---- Companion Bridge (Option 2: WiFi TCP + Bridge Serial) ----
+function bridgeWsBase() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}`;
+}
+
+async function probeBridgeServer() {
+  try {
+    const resp = await fetch("./api/status", { cache: "no-store" });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    if (json && json.ok && json.server === "openflash-studio-bridge") {
+      state.bridgeInfo = json;
+      return json;
+    }
+  } catch {
+    // Plain static server (http.server / GitHub Pages)
+  }
+  state.bridgeInfo = null;
+  return null;
+}
+
+async function refreshBridgePorts() {
+  const sel = $("bridge-serial-port");
+  sel.textContent = "";
+  try {
+    const resp = await fetch("./api/ports", { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const json = await resp.json();
+    if (!json.serial_available) {
+      sel.appendChild(makeEl("option", null, "pyserial not installed (pip install pyserial)"));
+      $("btn-bridge-serial").disabled = true;
+      return;
+    }
+    if (!json.ports.length) {
+      sel.appendChild(makeEl("option", null, "No serial ports detected"));
+      $("btn-bridge-serial").disabled = true;
+      return;
+    }
+    for (const p of json.ports) {
+      const opt = makeEl("option", null, `${p.device} — ${p.description || "Serial port"}`);
+      opt.value = p.device;
+      sel.appendChild(opt);
+    }
+    $("btn-bridge-serial").disabled = false;
+  } catch {
+    sel.appendChild(makeEl("option", null, "Bridge server not running"));
+    $("btn-bridge-serial").disabled = true;
+  }
+}
+
+$("btn-bridge").addEventListener("click", async () => {
+  setDialogError("bridge-dlg-error", "");
+  const info = await probeBridgeServer();
+  const statusEl = $("bridge-server-status");
+  if (info) {
+    statusEl.textContent = `Companion Bridge v${info.version} active at ${info.bind}. Connect over WiFi TCP or local serial.`;
+    $("btn-bridge-tcp").disabled = false;
+    await refreshBridgePorts();
+  } else {
+    statusEl.textContent = "Companion Bridge not detected. Start it with: python3 tools/studio_server.py (then open http://127.0.0.1:8765/).";
+    $("btn-bridge-tcp").disabled = true;
+    $("btn-bridge-serial").disabled = true;
+  }
+  bridgeDialog.showModal();
+});
+
+$("btn-bridge-refresh-ports").addEventListener("click", refreshBridgePorts);
+
+$("bridge-tcp-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  setDialogError("bridge-dlg-error", "");
+  const host = $("bridge-tcp-host").value.trim();
+  const port = Number($("bridge-tcp-port").value);
+  try {
+    await withHwBusy(async () => {
+      setStatus(`Connecting via Companion Bridge to WiFi TCP ${host}:${port}...`);
+      await serial.connectBridgeTcp({ wsBase: bridgeWsBase(), host, port });
+      await refreshDeviceInfoAndTelemetry();
+      bridgeDialog.close();
+      setStatus(`Connected over WiFi TCP to ${host}:${port} (${(state.info && state.info.name) || "ESP32"}).`);
+    });
+  } catch (err) {
+    await serial.disconnect();
+    resetHardwareState();
+    setDialogError("bridge-dlg-error", err.message);
+    setStatus(`WiFi TCP connect failed: ${err.message}`);
+  }
+});
+
+$("bridge-serial-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  setDialogError("bridge-dlg-error", "");
+  const port = $("bridge-serial-port").value;
+  try {
+    await withHwBusy(async () => {
+      setStatus(`Opening Bridge Serial ${port}...`);
+      await serial.connectBridgeSerial({ wsBase: bridgeWsBase(), port, baud: 921600 });
+      await refreshDeviceInfoAndTelemetry();
+      bridgeDialog.close();
+      setStatus(`Connected via Bridge Serial ${port} (${(state.info && state.info.name) || "ESP32"}).`);
+    });
+  } catch (err) {
+    await serial.disconnect();
+    resetHardwareState();
+    setDialogError("bridge-dlg-error", err.message);
+    setStatus(`Bridge Serial connect failed: ${err.message}`);
+  }
+});
+
+// ---- WiFi Setup Dialog ----
 $("btn-wifi-setup").addEventListener("click", () => {
+  setDialogError("wifi-dlg-error", "");
   wifiDialog.showModal();
 });
 $("wifi-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!serial.connected) return;
+  if (!serial.capabilities.serialMenu) return;
+  setDialogError("wifi-dlg-error", "");
   const ssid = $("wifi-ssid").value;
   const pass = $("wifi-pass").value;
   const port = $("wifi-port").value;
+  const clearSsid = $("wifi-clear-ssid").checked;
+  const clearPassword = $("wifi-clear-pass").checked;
   try {
-    setStatus("Saving WiFi settings to ESP32 NVS...");
-    const res = await serial.configureWifi({
-      ssid,
-      password: pass || undefined,
-      port,
+    await withHwBusy(async () => {
+      setStatus("Saving WiFi settings to ESP32 NVS...");
+      const res = await serial.configureWifi({ ssid, password: pass, port, clearSsid, clearPassword });
+      if (res.telemetry) updateTelemetryUi(res.telemetry);
+      wifiDialog.close();
+      if (res.ip) {
+        setStatus(`WiFi connected! IP: ${res.ip} (or esp-dumper.local).`);
+      } else if (res.needsReset) {
+        setStatus("WiFi settings saved to NVS — reset the ESP32 to apply the new SSID/port.");
+      } else if (res.skipped) {
+        setStatus("WiFi cleared — board is in USB-Serial-only mode.");
+      } else {
+        setStatus("WiFi settings saved, but connection did not succeed — check Device console log.");
+      }
     });
-    if (res.telemetry) updateTelemetryUi(res.telemetry);
-    wifiDialog.close();
-    setStatus(res.ip ? `WiFi connected! IP: ${res.ip} (or esp-dumper.local).` : "WiFi settings saved (USB-only or check SSID/password in log).");
   } catch (err) {
     $("device-console-drawer").open = true;
+    setDialogError("wifi-dlg-error", err.message);
     setStatus(`WiFi setup failed: ${err.message}`);
+  }
+});
+
+// ---- Pin Self-Test ('[D]') & Telemetry ----
+$("btn-pin-diag").addEventListener("click", async () => {
+  try {
+    await withHwBusy(async () => {
+      setStatus("Running weak-pull pin-continuity self-test ('[D]', CS# safe)...");
+      const { pinDiag, telemetry } = await serial.runPinDiag();
+      state.pinDiag = pinDiag;
+      if (telemetry) updateTelemetryUi(telemetry);
+      renderPinDiagResults(pinDiag);
+      if (!pinDiag.pins.length) {
+        setStatus("Pin self-test did not return pin rows — flash latest firmware with '[D]' support.");
+      } else {
+        setStatus(`Pin self-test ${pinDiag.pass ? "PASS" : "FAIL"} (${pinDiag.faults} fault, ${pinDiag.warnings} warn).`);
+      }
+    });
+  } catch (err) {
+    $("device-console-drawer").open = true;
+    setStatus(`Pin self-test failed: ${err.message}`);
+  }
+});
+
+$("btn-ident-refresh").addEventListener("click", async () => {
+  try {
+    await withHwBusy(async () => {
+      setStatus("Querying device identity...");
+      await refreshDeviceInfoAndTelemetry();
+      setStatus(`Identified ${(state.info && state.info.name) || "device"}.`);
+    });
+  } catch (err) {
+    setStatus(`Identify failed: ${err.message}`);
+  }
+});
+
+$("btn-refresh-tel").addEventListener("click", async () => {
+  try {
+    await withHwBusy(async () => {
+      setStatus("Refreshing Carrier telemetry...");
+      const { telemetry } = await serial.runMenuCommand(null, 4000);
+      updateTelemetryUi(telemetry);
+      renderBusDiagnostics();
+      setStatus("Telemetry updated.");
+    });
+  } catch (err) {
+    setStatus(`Telemetry refresh failed: ${err.message}`);
+  }
+});
+
+$("btn-power-cycle").addEventListener("click", async () => {
+  try {
+    await withHwBusy(async () => {
+      setStatus("Power-cycling target rail (700 ms)...");
+      const { telemetry } = await serial.runMenuCommand("V", 6000);
+      updateTelemetryUi(telemetry);
+      renderBusDiagnostics();
+      setStatus(`Power-cycle complete${telemetry.vtgtMv != null ? `: V_TGT ${telemetry.vtgtMv} mV (${telemetry.railName})` : "."}`);
+    });
+  } catch (err) {
+    setStatus(`Power-cycle failed: ${err.message}`);
+  }
+});
+
+$("btn-mute").addEventListener("click", async () => {
+  try {
+    await withHwBusy(async () => {
+      const { telemetry } = await serial.runMenuCommand("Q", 4000);
+      updateTelemetryUi(telemetry);
+      setStatus(
+        telemetry.muted === undefined
+          ? "Buzzer toggle not reported (Carrier v2.1 feature)."
+          : `Carrier buzzer: ${telemetry.muted ? "muted" : "on"}.`,
+      );
+    });
+  } catch (err) {
+    setStatus(`Buzzer toggle failed: ${err.message}`);
   }
 });
 
 $("btn-log-refresh-menu").addEventListener("click", async () => {
   try {
-    const { telemetry } = await serial.runMenuCommand(null, 4000);
-    updateTelemetryUi(telemetry);
-    renderBusDiagnostics();
-    setStatus("Menu telemetry refreshed.");
+    await withHwBusy(async () => {
+      const { telemetry } = await serial.runMenuCommand(null, 4000);
+      updateTelemetryUi(telemetry);
+      renderBusDiagnostics();
+      setStatus("Menu telemetry refreshed.");
+    });
   } catch (err) {
     setStatus(`Menu refresh failed: ${err.message}`);
   }
@@ -1089,83 +1624,38 @@ $("btn-log-clear").addEventListener("click", () => {
   $("device-log-badge").textContent = "0";
 });
 
-$("btn-bm-add").addEventListener("click", () => {
-  if (!state.dump) return;
-  const label = $("bm-label").value.trim() || `Offset`;
-  state.bookmarks.push({ offset: state.selectedOffset || 0, label });
-  $("bm-label").value = "";
-  renderBookmarks();
-  setStatus(`Bookmarked ${fmtHexOff(state.selectedOffset || 0)} (${label}).`);
-});
-$("btn-bm-export").addEventListener("click", () => {
-  downloadBlob(
-    `${state.dump ? state.dump.name : "dump"}.bookmarks.json`,
-    JSON.stringify(state.bookmarks, null, 2),
-    "application/json",
-  );
-});
+// ---- Dump Presets & Runtime Config ----
+const DUMP_PRESETS = {
+  safe: { clockHz: 1_000_000, batchPages: 4, maxRetries: 5, quad: false, eccOn: false, verify: true },
+  fast: { clockHz: 10_000_000, batchPages: 16, maxRetries: 3, quad: false, eccOn: false, verify: true },
+  ecc:  { clockHz: 10_000_000, batchPages: 16, maxRetries: 3, quad: false, eccOn: true,  verify: true },
+  quad: { clockHz: 20_000_000, batchPages: 16, maxRetries: 3, quad: true,  eccOn: false, verify: true },
+};
 
-$("strings-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  renderStringsTable();
-});
-$("strings-minlen").addEventListener("change", renderStringsTable);
-
-$("btn-ident-refresh").addEventListener("click", async () => {
-  try {
-    setStatus("Querying device identity...");
-    await refreshDeviceInfoAndTelemetry();
-    setStatus(`Identified ${(state.info && state.info.name) || "device"}.`);
-  } catch (err) {
-    setStatus(`Identify failed: ${err.message}`);
-  }
-});
-
-$("btn-refresh-tel").addEventListener("click", async () => {
-  try {
-    setStatus("Refreshing Carrier telemetry...");
-    const { telemetry } = await serial.runMenuCommand(null, 3000);
-    updateTelemetryUi(telemetry);
-    setStatus("Telemetry updated.");
-  } catch (err) {
-    setStatus(`Telemetry refresh failed: ${err.message}`);
-  }
-});
-
-$("btn-power-cycle").addEventListener("click", async () => {
-  try {
-    setStatus("Power-cycling target rail (700 ms)...");
-    const { telemetry } = await serial.runMenuCommand("V", 5000);
-    updateTelemetryUi(telemetry);
-    setStatus(`Power-cycle complete${telemetry.vtgtMv != null ? `: V_TGT ${telemetry.vtgtMv} mV (${telemetry.railName})` : "."}`);
-  } catch (err) {
-    setStatus(`Power-cycle failed: ${err.message}`);
-  }
-});
-
-$("btn-mute").addEventListener("click", async () => {
-  try {
-    const { telemetry } = await serial.runMenuCommand("Q", 3000);
-    updateTelemetryUi(telemetry);
-    setStatus(`Carrier buzzer: ${telemetry.muted ? "muted" : "on"}.`);
-  } catch (err) {
-    setStatus(`Buzzer toggle failed: ${err.message}`);
-  }
+document.querySelectorAll(".preset-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const p = DUMP_PRESETS[btn.dataset.preset];
+    if (!p) return;
+    applyCfgToForm(p);
+    setStatus(`Preset loaded (${btn.textContent}). Click Apply config to push to device.`);
+  });
 });
 
 $("cfg-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
-    const cfg = await serial.applyConfig({
-      clockHz: Number($("cfg-clock").value),
-      batchPages: Number($("cfg-batch").value),
-      maxRetries: Number($("cfg-retries").value),
-      quad: $("cfg-quad").checked,
-      eccOn: $("cfg-ecc").checked,
-      verify: $("cfg-verify").checked,
+    await withHwBusy(async () => {
+      const cfg = await serial.applyConfig({
+        clockHz: Number($("cfg-clock").value),
+        batchPages: Number($("cfg-batch").value),
+        maxRetries: Number($("cfg-retries").value),
+        quad: $("cfg-quad").checked,
+        eccOn: $("cfg-ecc").checked,
+        verify: $("cfg-verify").checked,
+      });
+      applyCfgToForm(cfg);
+      setStatus(`Config applied: ${fmtMhz(cfg.clockHz)}, ${cfg.quad ? "quad" : "single"}, ECC ${cfg.eccOn ? "on" : "off"}.`);
     });
-    applyCfgToForm(cfg);
-    setStatus(`Config applied: ${(cfg.clockHz / 1e6).toFixed(0)} MHz, ${cfg.quad ? "quad" : "single"}, ECC ${cfg.eccOn ? "on" : "off"}.`);
   } catch (err) {
     setStatus(`Config error: ${err.message}`);
   }
@@ -1173,22 +1663,27 @@ $("cfg-form").addEventListener("submit", async (e) => {
 
 $("btn-calibrate").addEventListener("click", async () => {
   try {
-    setStatus("Running auto-clock calibration ladder (1..40 MHz)...");
-    const { telemetry } = await serial.runMenuCommand("K", 15000);
-    const box = $("cal-results");
-    box.textContent = "";
-    if (telemetry.calSteps && telemetry.calSteps.length) {
-      box.hidden = false;
-      for (const s of telemetry.calSteps) {
-        box.appendChild(makeEl("span", `cal-chip ${s.pass ? "cal-pass" : "cal-fail"}`, `${s.mhz} MHz ${s.pass ? "PASS" : "FAIL"}`));
+    await withHwBusy(async () => {
+      setStatus("Running auto-clock calibration ladder (1..40 MHz)...");
+      const { telemetry } = await serial.runMenuCommand("K", 15000);
+      const box = $("cal-results");
+      box.textContent = "";
+      if (telemetry.calSteps && telemetry.calSteps.length) {
+        box.hidden = false;
+        for (const s of telemetry.calSteps) {
+          box.appendChild(makeEl("span", `cal-chip ${s.pass ? "cal-pass" : "cal-fail"}`, `${s.mhz} MHz ${s.pass ? "PASS" : "FAIL"}`));
+        }
+      } else {
+        box.hidden = true;
       }
-    }
-    if (telemetry.calBestHz) {
-      ensureClockOption(telemetry.calBestHz);
-      setStatus(`Auto-calibration selected ${(telemetry.calBestHz / 1e6).toFixed(0)} MHz.`);
-    } else {
-      setStatus("Calibration finished (check wiring if no step passed).");
-    }
+      if (telemetry.calBestHz) {
+        ensureClockOption(telemetry.calBestHz);
+        if (state.cfg) state.cfg.clockHz = telemetry.calBestHz;
+        setStatus(`Auto-calibration selected ${fmtMhz(telemetry.calBestHz)}.`);
+      } else {
+        setStatus("Calibration finished (check wiring if no step passed).");
+      }
+    });
   } catch (err) {
     setStatus(`Calibration failed: ${err.message}`);
   }
@@ -1196,15 +1691,26 @@ $("btn-calibrate").addEventListener("click", async () => {
 
 async function runCapture(mode) {
   const copies = mode === "full" ? Number($("dump-copies").value) : 1;
-  const startPage = Number($("range-start").value) || 0;
-  const count = Number($("range-count").value) || 64;
+  const startRaw = Number($("range-start").value);
+  const countRaw = Number($("range-count").value);
+  if (mode === "range" && (!Number.isInteger(startRaw) || startRaw < 0 || !Number.isInteger(countRaw) || countRaw < 1)) {
+    throw new Error("Enter a non-negative start page and a positive page count.");
+  }
+  const startPage = mode === "range" ? startRaw : 0;
+  const count = mode === "range" ? countRaw : 0;
   const prog = $("dump-progress");
   state.speedSamples = [];
   drawSpeedGraph();
 
+  if (copies > 1) {
+    state.repairSlots = [];
+    invalidateRepairResult();
+    renderRepairSlots();
+  }
+
   let lastRes = null;
   for (let c = 0; c < copies; c++) {
-    const label = mode === "range" ? `Range peek (${count} pages)` : `Full dump ${c + 1}/${copies}`;
+    const label = mode === "range" ? `Range peek (${count} pages from #${startPage})` : `Full dump ${c + 1}/${copies}`;
     setStatus(`Streaming ${label}...`);
     const res = await serial.streamPages({
       mode,
@@ -1227,18 +1733,32 @@ async function runCapture(mode) {
       pageSize: res.geom.pageSize,
       spareSize: res.geom.spareSize,
       pagesPerBlock: res.geom.pagesPerBlock,
-      totalBlocks: res.geom.totalBlocks,
+      totalBlocks: mode === "range" ? Math.ceil(res.geom.totalPages / Math.max(1, res.geom.pagesPerBlock)) : res.geom.totalBlocks,
       totalPages: res.geom.totalPages,
       bbm: state.activeProfile ? state.activeProfile.bbm : DEFAULT_BBM,
     };
-    const name = mode === "range"
-      ? `range_${startPage}_${count}.bin`
-      : `dump_pass${c + 1}.bin`;
-    const dumpObj = { name, data: res.data, geom, badPages: res.badPages, healedPages: [], meta: { geometry: res.geom } };
+    const name = mode === "range" ? `range_${startPage}_${count}.bin` : `dump_pass${c + 1}.bin`;
+    const dumpObj = {
+      name,
+      data: res.data,
+      geom,
+      startPage,
+      crcVerified: true,
+      badPages: res.badPages,
+      healedPages: [],
+      meta: {
+        geometry: res.geom,
+        ecc_on: Boolean(res.geom.flags & 0x01),
+        quad: Boolean(res.geom.flags & 0x02),
+        verify: Boolean(res.geom.flags & 0x04),
+        profile: state.activeProfile ? { name: state.activeProfile.name } : (state.info && state.info.name ? { name: state.info.name } : undefined),
+      },
+    };
     lastRes = dumpObj;
     if (copies > 1) addRepairSlot(dumpObj);
   }
   if (lastRes) {
+    state.explicitProfileOverride = false;
     await setActiveDump(lastRes);
     setStatus(`Capture complete: ${lastRes.name} (${lastRes.badPages.length} bad CRC page(s)).`);
   }
@@ -1246,7 +1766,7 @@ async function runCapture(mode) {
 
 $("btn-dump").addEventListener("click", async () => {
   try {
-    await runCapture("full");
+    await withHwBusy(() => runCapture("full"));
   } catch (err) {
     setStatus(`Dump failed: ${err.message}`);
   }
@@ -1254,7 +1774,7 @@ $("btn-dump").addEventListener("click", async () => {
 
 $("btn-range").addEventListener("click", async () => {
   try {
-    await runCapture("range");
+    await withHwBusy(() => runCapture("range"));
   } catch (err) {
     setStatus(`Range peek failed: ${err.message}`);
   }
@@ -1262,32 +1782,58 @@ $("btn-range").addEventListener("click", async () => {
 
 $("btn-heal").addEventListener("click", async () => {
   if (!state.dump || !state.dump.badPages.length) return;
+  const dump = state.dump;
+  const g = activeGeom();
+  if (!g.pageSize) {
+    setStatus("Cannot heal: unknown page size. Assign a chip profile or load .meta.json first.");
+    return;
+  }
+  const basePage = dump.startPage || 0;
+  const relPending = [...new Set(dump.badPages)].sort((a, b) => a - b);
+  const chipIndices = relPending.map((rel) => basePage + rel);
+  const recoveredRel = new Set();
+
   try {
-    const pending = [...new Set(state.dump.badPages)].sort((a, b) => a - b);
-    setStatus(`Healing ${pending.length} bad page(s) via batched 'X' (max ${REREAD_MAX}/batch)...`);
-    const res = await serial.streamPages({
-      mode: "reread",
-      pageIndices: pending,
-      onPage: (pageIdx, pageBytes, ok) => {
-        if (ok) {
-          state.dump.data.set(pageBytes, pageIdx * state.dump.geom.pageSize);
-          state.dump.healedPages.push(pageIdx);
-        }
-      },
-      onProgress: ({ done, total, mbps }) => {
-        $("dump-progress").max = total || 1;
-        $("dump-progress").value = done;
-        $("dump-progress-text").textContent = `${done} / ${total} healed`;
-        $("dump-speed-text").textContent = `${mbps.toFixed(2)} MB/s`;
-      },
+    await withHwBusy(async () => {
+      setStatus(`Healing ${relPending.length} bad page(s) via batched 'X' (max ${REREAD_MAX}/batch)...`);
+      await serial.streamPages({
+        mode: "reread",
+        pageIndices: chipIndices,
+        onHeader: (hdrGeom) => {
+          if (hdrGeom.pageSize !== g.pageSize) {
+            throw new Error(`Page size mismatch: device=${hdrGeom.pageSize} B vs loaded dump=${g.pageSize} B`);
+          }
+        },
+        onPage: (chipPageIdx, pageBytes, ok) => {
+          const relIdx = chipPageIdx - basePage;
+          const byteOff = relIdx * g.pageSize;
+          if (!ok || relIdx < 0 || byteOff + pageBytes.length > dump.data.length) return;
+          dump.data.set(pageBytes, byteOff);
+          recoveredRel.add(relIdx);
+          if (!dump.healedPageSet.has(relIdx)) {
+            dump.healedPageSet.add(relIdx);
+            dump.healedPages.push(relIdx);
+          }
+        },
+        onProgress: ({ done, total, mbps }) => {
+          $("dump-progress").max = total || 1;
+          $("dump-progress").value = done;
+          $("dump-progress-text").textContent = `${done} / ${total} healed`;
+          $("dump-speed-text").textContent = `${mbps.toFixed(2)} MB/s`;
+        },
+      });
     });
-    state.dump.badPages = res.stillBad;
-    state.dump.badPageSet = new Set(res.stillBad);
-    await refreshAllViewsForDump();
-    updateConnectionUi();
-    setStatus(`Heal complete: ${res.recovered.length}/${pending.length} recovered (${res.stillBad.length} still bad).`);
+    const stillBad = relPending.filter((p) => !recoveredRel.has(p));
+    setStatus(`Heal complete: ${recoveredRel.size}/${relPending.length} recovered (${stillBad.length} still bad).`);
   } catch (err) {
-    setStatus(`Heal failed: ${err.message}`);
+    setStatus(`Heal interrupted: ${err.message} (${recoveredRel.size} page(s) saved).`);
+  } finally {
+    if (recoveredRel.size > 0) {
+      dump.badPages = dump.badPages.filter((p) => !recoveredRel.has(p));
+      dump.badPageSet = new Set(dump.badPages);
+      await refreshAllViewsForDump();
+    }
+    updateConnectionUi();
   }
 });
 
@@ -1297,15 +1843,19 @@ $("btn-dl-bin").addEventListener("click", () => {
 $("btn-dl-meta").addEventListener("click", () => {
   if (!state.dump) return;
   const g = activeGeom();
+  const prev = state.dump.meta || {};
   const payload = {
+    ...prev,
     geometry: {
+      ...(prev.geometry || {}),
       page_size: g.pageSize,
       spare_size: g.spareSize,
       pages_per_block: g.pagesPerBlock,
       total_blocks: g.totalBlocks,
       total_pages: g.pageSize ? Math.floor(state.dump.data.length / g.pageSize) : 0,
     },
-    profile: state.activeProfile ? { name: state.activeProfile.name } : undefined,
+    profile: state.activeProfile ? { name: state.activeProfile.name } : prev.profile,
+    start_page: state.dump.startPage || 0,
     bad_page_count: state.dump.badPages.length,
     sha256: state.dump.sha256,
   };
@@ -1316,23 +1866,29 @@ $("btn-dl-bad").addEventListener("click", () => {
   downloadBlob(`${state.dump.name}.badpages.json`, JSON.stringify({ bad_pages: state.dump.badPages }, null, 2), "application/json");
 });
 
-// ---- Canvases: Speed Graph, Page Heatmap, Shannon Entropy Map ----
+// ---- Canvases: Speed Graph, Rail History, Page Heatmap, Shannon Entropy Map ----
 function drawSpeedGraph() {
-  const canvas = $("speed-canvas");
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
+  const { ctx, w, h } = prepareCanvas($("speed-canvas"), 520, 68);
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = cssVar("--elev", "#1c2430");
   ctx.fillRect(0, 0, w, h);
   if (!state.speedSamples.length) return;
 
   const maxVal = Math.max(0.5, ...state.speedSamples) * 1.15;
-  ctx.strokeStyle = cssVar("--accent", "#2d9cdb");
+  const col = cssVar("--accent", "#4db4f0");
+  ctx.strokeStyle = col;
+  ctx.fillStyle = col;
   ctx.lineWidth = 2;
+  if (state.speedSamples.length === 1) {
+    const y = h - 6 - (state.speedSamples[0] / maxVal) * (h - 14);
+    ctx.beginPath();
+    ctx.arc(w / 2, y, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
   ctx.beginPath();
   state.speedSamples.forEach((v, i) => {
-    const x = state.speedSamples.length === 1 ? w : (i / (state.speedSamples.length - 1)) * (w - 8) + 4;
+    const x = (i / (state.speedSamples.length - 1)) * (w - 8) + 4;
     const y = h - 6 - (v / maxVal) * (h - 14);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
@@ -1340,11 +1896,48 @@ function drawSpeedGraph() {
   ctx.stroke();
 }
 
+function drawRailHistory() {
+  const canvas = $("rail-canvas");
+  if (!canvas) return;
+  const { ctx, w, h } = prepareCanvas(canvas, 520, 48);
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = cssVar("--elev", "#1c2430");
+  ctx.fillRect(0, 0, w, h);
+  const hist = state.railHistory;
+  if (!hist.length) return;
+
+  const maxMv = 4500;
+  const plotSeries = (key, color) => {
+    const pts = hist.map((s, i) => ({ i, v: s[key] })).filter((p) => p.v != null);
+    if (!pts.length) return;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 1.75;
+    if (pts.length === 1) {
+      const y = h - 4 - (Math.min(maxMv, pts[0].v) / maxMv) * (h - 8);
+      ctx.beginPath();
+      ctx.arc(w / 2, y, 3, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const x = (p.i / Math.max(1, hist.length - 1)) * (w - 8) + 4;
+      const y = h - 4 - (Math.min(maxMv, p.v) / maxMv) * (h - 8);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  plotSeries("vtgtMv", cssVar("--ok", "#3ad178"));
+  plotSeries("vbatMv", cssVar("--warn", "#f0b048"));
+  const last = hist[hist.length - 1];
+  $("rail-history-label").textContent =
+    `Carrier rail history (${hist.length} samples) · latest V_TGT ${last.vtgtMv ?? "—"} mV · VBAT ${last.vbatMv ?? "USB"} mV`;
+}
+
 function drawHeatmap() {
-  const canvas = $("heatmap-canvas");
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
+  const { ctx, w, h } = prepareCanvas($("heatmap-canvas"), 960, 192);
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = cssVar("--elev", "#1c2430");
   ctx.fillRect(0, 0, w, h);
@@ -1365,16 +1958,15 @@ function drawHeatmap() {
   const rows = Math.ceil(totalPages / cols);
   const cw = w / cols;
   const ch = h / rows;
-  state.heatmapGrid = { totalPages, cols, rows, cw, ch, pageSize: g.pageSize, pagesPerBlock: g.pagesPerBlock };
+  state.heatmapGrid = { totalPages, cols, rows, cw, ch, w, h, pageSize: g.pageSize, pagesPerBlock: g.pagesPerBlock };
 
-  const badSet = new Set(dump.badPages || []);
-  const healedSet = new Set(dump.healedPages || []);
-  const cOk = cssVar("--ok", "#27ae60");
-  const cWarn = cssVar("--warn", "#e2a03f");
-  const cBad = cssVar("--bad", "#e05252");
+  const badSet = dump.badPageSet || new Set(dump.badPages || []);
+  const healedSet = dump.healedPageSet || new Set(dump.healedPages || []);
+  const baseColor = dump.crcVerified ? cssVar("--ok", "#3ad178") : cssVar("--border", "#283342");
+  const cWarn = cssVar("--warn", "#f0b048");
+  const cBad = cssVar("--bad", "#f26c6c");
 
-  // Paint baseline healthy field, then overlay healed/bad pages for O(bad) speed on 131k-page chips
-  ctx.fillStyle = cOk;
+  ctx.fillStyle = baseColor;
   ctx.fillRect(0, 0, w, h);
 
   const pad = Math.min(1, cw > 4 ? 0.5 : 0);
@@ -1396,7 +1988,7 @@ function drawHeatmap() {
   }
 
   $("heatmap-caption").textContent =
-    `${totalPages.toLocaleString()} pages · ${healedSet.size} healed · ${badSet.size} CRC bad. Click any cell to inspect that page in Hex.`;
+    `${totalPages.toLocaleString()} pages (${dump.crcVerified ? "CRC-verified" : "unverified offline"}) · ${healedSet.size} healed · ${badSet.size} CRC bad. Click any cell to inspect in Hex.`;
   $("badpages-preview").textContent = badSet.size
     ? `Bad pages: ${[...badSet].sort((a, b) => a - b).slice(0, 24).join(", ")}${badSet.size > 24 ? "…" : ""}`
     : "";
@@ -1407,17 +1999,18 @@ $("heatmap-canvas").addEventListener("mousemove", (e) => {
   const tip = $("heatmap-tooltip");
   if (!grid || !state.dump) { tip.hidden = true; return; }
   const r = e.currentTarget.getBoundingClientRect();
-  const x = (e.clientX - r.left) * (e.currentTarget.width / r.width);
-  const y = (e.clientY - r.top) * (e.currentTarget.height / r.height);
+  if (!r.width || !r.height) { tip.hidden = true; return; }
+  const x = (e.clientX - r.left) * (grid.w / r.width);
+  const y = (e.clientY - r.top) * (grid.h / r.height);
   const col = Math.floor(x / grid.cw);
   const row = Math.floor(y / grid.ch);
   const p = row * grid.cols + col;
   if (p < 0 || p >= grid.totalPages) { tip.hidden = true; return; }
-  const blk = grid.pagesPerBlock > 0 ? Math.floor(p / grid.pagesPerBlock) : 0;
-  const badSet = state.dump.badPageSet || new Set(state.dump.badPages || []);
-  const status = badSet.has(p) ? "CRC BAD"
-    : state.dump.healedPages.includes(p) ? "HEALED" : "CRC OK";
-  tip.textContent = `Page ${p} · Block ${blk} · ${fmtHexOff(p * grid.pageSize)} · ${status}`;
+  const blkText = grid.pagesPerBlock > 0 ? `Block ${Math.floor(p / grid.pagesPerBlock)}` : "Linear";
+  const status = state.dump.badPageSet.has(p) ? "CRC BAD"
+    : state.dump.healedPageSet.has(p) ? "HEALED"
+    : state.dump.crcVerified ? "CRC OK" : "OFFLINE";
+  tip.textContent = `Page ${p + (state.dump.startPage || 0)} · ${blkText} · ${fmtHexOff(p * grid.pageSize)} · ${status}`;
   tip.hidden = false;
 });
 $("heatmap-canvas").addEventListener("mouseleave", () => { $("heatmap-tooltip").hidden = true; });
@@ -1425,31 +2018,29 @@ $("heatmap-canvas").addEventListener("click", (e) => {
   const grid = state.heatmapGrid;
   if (!grid) return;
   const r = e.currentTarget.getBoundingClientRect();
-  const x = (e.clientX - r.left) * (e.currentTarget.width / r.width);
-  const y = (e.clientY - r.top) * (e.currentTarget.height / r.height);
+  if (!r.width || !r.height) return;
+  const x = (e.clientX - r.left) * (grid.w / r.width);
+  const y = (e.clientY - r.top) * (grid.h / r.height);
   const p = Math.floor(y / grid.ch) * grid.cols + Math.floor(x / grid.cw);
   if (p >= 0 && p < grid.totalPages) jumpToHexOffset(p * grid.pageSize);
 });
 
 function drawEntropyMap() {
-  const canvas = $("entropy-canvas");
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
+  const { ctx, w, h } = prepareCanvas($("entropy-canvas"), 960, 220);
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = cssVar("--elev", "#1c2430");
   ctx.fillRect(0, 0, w, h);
 
   const triage = state.triage;
-  if (!triage || !triage.entropySeries.length) return;
-  const padL = 32;
+  if (!triage || !triage.entropySeries.length || !triage.size) return;
+  const padL = 34;
+  const padR = 10;
   const padB = 18;
   const padT = 10;
-  const plotW = w - padL - 10;
-  const plotH = h - padT - padB;
+  const plotW = Math.max(1, w - padL - padR);
+  const plotH = Math.max(1, h - padT - padB);
   const yFor = (ent) => padT + plotH * (1 - ent / 8);
 
-  // Horizontal threshold guides
   ctx.font = "11px monospace";
   ctx.fillStyle = cssVar("--muted", "#8f9baa");
   ctx.strokeStyle = cssVar("--border", "#283342");
@@ -1458,14 +2049,13 @@ function drawEntropyMap() {
     const y = yFor(thr);
     ctx.beginPath();
     ctx.moveTo(padL, y);
-    ctx.lineTo(w - 10, y);
+    ctx.lineTo(w - padR, y);
     ctx.stroke();
     ctx.fillText(thr.toFixed(1), 4, y + 4);
   }
   ctx.setLineDash([]);
 
-  // Signature vertical markers
-  ctx.strokeStyle = cssVar("--warn", "#e2a03f");
+  ctx.strokeStyle = cssVar("--warn", "#f0b048");
   ctx.lineWidth = 1;
   for (const s of triage.signatures) {
     const x = padL + (s.offset / triage.size) * plotW;
@@ -1475,13 +2065,14 @@ function drawEntropyMap() {
     ctx.stroke();
   }
 
-  // Entropy waveform
+  // Plot entropy buckets aligned strictly to byte-offset midpoints (matching signature markers & click-to-jump)
   const series = triage.entropySeries;
-  ctx.strokeStyle = cssVar("--accent", "#2d9cdb");
+  ctx.strokeStyle = cssVar("--accent", "#4db4f0");
   ctx.lineWidth = 2;
   ctx.beginPath();
   series.forEach((b, i) => {
-    const x = series.length === 1 ? padL + plotW / 2 : padL + (i / (series.length - 1)) * plotW;
+    const midOff = b.offset + (b.length || 0) / 2;
+    const x = padL + (midOff / triage.size) * plotW;
     const y = yFor(b.entropy);
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
@@ -1489,16 +2080,30 @@ function drawEntropyMap() {
   ctx.stroke();
 }
 
+function bucketForByteOffset(series, byteOff) {
+  let lo = 0;
+  let hi = series.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const b = series[mid];
+    if (byteOff < b.offset) hi = mid - 1;
+    else if (byteOff >= b.offset + (b.length || 1)) lo = mid + 1;
+    else return b;
+  }
+  return series[Math.max(0, Math.min(series.length - 1, lo))];
+}
+
 $("entropy-canvas").addEventListener("mousemove", (e) => {
   const triage = state.triage;
   const tip = $("entropy-tooltip");
-  if (!triage || !triage.entropySeries.length) { tip.hidden = true; return; }
+  if (!triage || !triage.entropySeries.length || !triage.size) { tip.hidden = true; return; }
   const r = e.currentTarget.getBoundingClientRect();
-  const x = (e.clientX - r.left) * (e.currentTarget.width / r.width);
-  const ratio = Math.max(0, Math.min(1, (x - 32) / (e.currentTarget.width - 42)));
-  const idx = Math.min(triage.entropySeries.length - 1, Math.floor(ratio * triage.entropySeries.length));
-  const b = triage.entropySeries[idx];
-  tip.textContent = `${fmtHexOff(b.offset)} · ${b.entropy.toFixed(2)} b/B · ${b.erasedPct.toFixed(0)}% 0xFF`;
+  if (!r.width || !r.height) { tip.hidden = true; return; }
+  const x = e.clientX - r.left;
+  const ratio = Math.max(0, Math.min(1, (x - 34) / Math.max(1, r.width - 44)));
+  const byteOff = Math.floor(ratio * triage.size);
+  const b = bucketForByteOffset(triage.entropySeries, byteOff);
+  tip.textContent = `${fmtHexOff(byteOff)} (chunk ${fmtHexOff(b.offset)}) · ${b.entropy.toFixed(2)} b/B · ${b.erasedPct.toFixed(0)}% 0xFF`;
   tip.hidden = false;
 });
 $("entropy-canvas").addEventListener("mouseleave", () => { $("entropy-tooltip").hidden = true; });
@@ -1506,47 +2111,83 @@ $("entropy-canvas").addEventListener("click", (e) => {
   const triage = state.triage;
   if (!triage || !triage.size) return;
   const r = e.currentTarget.getBoundingClientRect();
-  const x = (e.clientX - r.left) * (e.currentTarget.width / r.width);
-  const ratio = Math.max(0, Math.min(1, (x - 32) / (e.currentTarget.width - 42)));
+  if (!r.width || !r.height) return;
+  const x = e.clientX - r.left;
+  const ratio = Math.max(0, Math.min(1, (x - 34) / Math.max(1, r.width - 44)));
   jumpToHexOffset(Math.floor(ratio * triage.size));
 });
 
 function redrawCanvases() {
   drawSpeedGraph();
+  drawRailHistory();
   drawHeatmap();
   drawEntropyMap();
 }
 
-// ---- Hex Toolbar Actions ----
+if (typeof ResizeObserver !== "undefined") {
+  const canvasRO = new ResizeObserver(() => redrawCanvases());
+  for (const id of ["speed-canvas", "rail-canvas", "heatmap-canvas", "entropy-canvas"]) {
+    const el = $(id);
+    if (el) canvasRO.observe(el);
+  }
+}
+
+// ---- Hex Toolbar Actions & Bookmarks ----
+function bindEnter(inputId, btnId) {
+  const el = $(inputId);
+  if (!el) return;
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $(btnId).click();
+    }
+  });
+}
+
 $("btn-jump-off").addEventListener("click", () => {
+  if (!state.dump) { setStatus("Load a dump first."); return; }
   const off = parseFlexInt($("hex-jump-off").value);
-  if (!Number.isFinite(off) || off < 0) {
-    setStatus("Enter a valid hex (0x1000) or decimal byte offset.");
+  if (!Number.isFinite(off) || off < 0 || off >= state.dump.data.length) {
+    setStatus(`Enter a valid byte offset (0 .. ${fmtHexOff(Math.max(0, state.dump.data.length - 1))}).`);
     return;
   }
   hexView.jumpToOffset(off);
 });
 $("btn-jump-page").addEventListener("click", () => {
+  if (!state.dump) { setStatus("Load a dump first."); return; }
+  const g = activeGeom();
+  if (!g.pageSize) { setStatus("Load a chip profile or .meta.json to jump by page."); return; }
   const p = Number($("hex-jump-page").value);
-  if (!activeGeom().pageSize) { setStatus("Load a chip profile or .meta.json to jump by page."); return; }
+  if (!Number.isInteger(p) || p < 0) { setStatus("Enter a non-negative integer page index."); return; }
   hexView.jumpToPage(p);
 });
 $("btn-jump-blk").addEventListener("click", () => {
+  if (!state.dump) { setStatus("Load a dump first."); return; }
+  const g = activeGeom();
+  if (!g.pageSize || !g.pagesPerBlock) { setStatus("Load a chip profile or .meta.json to jump by block."); return; }
   const b = Number($("hex-jump-blk").value);
-  if (!activeGeom().pagesPerBlock) { setStatus("Load a chip profile or .meta.json to jump by block."); return; }
+  if (!Number.isInteger(b) || b < 0) { setStatus("Enter a non-negative integer block index."); return; }
   hexView.jumpToBlock(b);
 });
+
+$("hex-search").addEventListener("input", () => { state.searchCursor = 0; });
+$("hex-search-mode").addEventListener("change", () => { state.searchCursor = 0; });
+
 $("btn-hex-find").addEventListener("click", () => {
-  if (!state.dump) return;
+  if (!state.dump) { setStatus("Load a dump first."); return; }
   try {
     const needle = parseSearchBytes($("hex-search").value, $("hex-search-mode").value);
     if (!needle.length) return;
     let idx = findPattern(state.dump.data, needle, state.searchCursor);
-    if (idx < 0 && state.searchCursor > 0) idx = findPattern(state.dump.data, needle, 0);
+    let wrapped = false;
+    if (idx < 0 && state.searchCursor > 0) {
+      idx = findPattern(state.dump.data, needle, 0);
+      wrapped = true;
+    }
     if (idx >= 0) {
       state.searchCursor = idx + 1;
       hexView.jumpToOffset(idx);
-      setStatus(`Found match at ${fmtHexOff(idx)}.`);
+      setStatus(`Found match at ${fmtHexOff(idx)}${wrapped ? " (wrapped to start)" : ""}.`);
     } else {
       setStatus("Pattern not found in dump.");
     }
@@ -1554,6 +2195,29 @@ $("btn-hex-find").addEventListener("click", () => {
     setStatus(err.message);
   }
 });
+
+$("btn-bm-add").addEventListener("click", () => {
+  if (!state.dump) return;
+  const label = $("bm-label").value.trim() || "Offset";
+  state.bookmarks.push({ offset: state.selectedOffset || 0, label });
+  $("bm-label").value = "";
+  renderBookmarks();
+  updateConnectionUi();
+  setStatus(`Bookmarked ${fmtHexOff(state.selectedOffset || 0)} (${label}).`);
+});
+$("btn-bm-export").addEventListener("click", () => {
+  downloadBlob(
+    `${state.dump ? state.dump.name : "dump"}.bookmarks.json`,
+    JSON.stringify(state.bookmarks, null, 2),
+    "application/json",
+  );
+});
+
+bindEnter("hex-jump-off", "btn-jump-off");
+bindEnter("hex-jump-page", "btn-jump-page");
+bindEnter("hex-jump-blk", "btn-jump-blk");
+bindEnter("hex-search", "btn-hex-find");
+bindEnter("bm-label", "btn-bm-add");
 
 $("btn-strip-oob").addEventListener("click", () => {
   if (!state.dump) return;
@@ -1573,13 +2237,47 @@ $("btn-strip-oob").addEventListener("click", () => {
 });
 
 // ---- Verify / Repair Slots ----
+function invalidateRepairResult() {
+  state.repairResult = null;
+  $("diff-tbody").textContent = "";
+  $("repair-summary").textContent = "Add at least two equal-sized dumps and click Compare & repair.";
+  $("btn-load-repaired").disabled = true;
+  $("btn-dl-repaired").disabled = true;
+  $("btn-dl-report").disabled = true;
+}
+
 function addRepairSlot(slot) {
   if (state.repairSlots.length >= MAX_REPAIR_SLOTS) {
     setStatus(`Maximum ${MAX_REPAIR_SLOTS} repair slots reached.`);
     return;
   }
   state.repairSlots.push(slot);
+  invalidateRepairResult();
   renderRepairSlots();
+}
+
+function applySidecarsToRepairSlots(jsonMap) {
+  let matched = 0;
+  for (const [lowerName, { obj }] of jsonMap) {
+    for (const slot of state.repairSlots) {
+      const sLower = slot.name.toLowerCase();
+      const sStem = sLower.replace(/\.bin$/i, "");
+      if (lowerName === `${sLower}.badpages.json` || lowerName === `${sStem}.badpages.json`) {
+        if (Array.isArray(obj.bad_pages)) {
+          slot.badPages = obj.bad_pages;
+          matched++;
+        }
+      } else if (lowerName === `${sLower}.meta.json` || lowerName === `${sStem}.meta.json`) {
+        const g = parseMetaGeom(obj);
+        if (g) { slot.geom = g; matched++; }
+      }
+    }
+  }
+  if (matched) {
+    invalidateRepairResult();
+    renderRepairSlots();
+    setStatus(`Attached ${matched} sidecar(s) to repair slots.`);
+  }
 }
 
 function renderRepairSlots() {
@@ -1592,6 +2290,7 @@ function renderRepairSlots() {
     rm.type = "button";
     rm.addEventListener("click", () => {
       state.repairSlots.splice(i, 1);
+      invalidateRepairResult();
       renderRepairSlots();
     });
     li.appendChild(info);
@@ -1602,40 +2301,51 @@ function renderRepairSlots() {
   $("btn-run-repair").disabled = state.repairSlots.length < 2;
 }
 
+async function handleRepairFiles(fileList) {
+  try {
+    const { parsedBins, jsonMap } = await parseUploadedBatch(fileList);
+    for (const b of parsedBins) addRepairSlot(b);
+    if (!parsedBins.length && jsonMap.size) applySidecarsToRepairSlots(jsonMap);
+  } catch (err) {
+    setStatus(`Repair file load failed: ${err.message}`);
+  }
+}
+
 $("btn-add-repair").addEventListener("click", () => $("repair-files-input").click());
 $("repair-files-input").addEventListener("change", async (e) => {
   if (!e.target.files || !e.target.files.length) return;
-  const { parsedBins } = await parseUploadedBatch(e.target.files);
+  const files = e.target.files;
   e.target.value = "";
-  for (const b of parsedBins) addRepairSlot(b);
+  await handleRepairFiles(files);
 });
 $("btn-clear-repair").addEventListener("click", () => {
   state.repairSlots = [];
-  state.repairResult = null;
+  invalidateRepairResult();
   renderRepairSlots();
-  $("diff-tbody").textContent = "";
-  $("repair-summary").textContent = "Add at least two equal-sized dumps and click Compare & repair.";
-  $("btn-load-repaired").disabled = true;
-  $("btn-dl-repaired").disabled = true;
-  $("btn-dl-report").disabled = true;
 });
 
 const dropzone = $("repair-dropzone");
+dropzone.addEventListener("click", () => $("repair-files-input").click());
+dropzone.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    $("repair-files-input").click();
+  }
+});
 dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("drag-over"); });
 dropzone.addEventListener("dragleave", () => dropzone.classList.remove("drag-over"));
 dropzone.addEventListener("drop", async (e) => {
   e.preventDefault();
   dropzone.classList.remove("drag-over");
   if (!e.dataTransfer.files.length) return;
-  const { parsedBins } = await parseUploadedBatch(e.dataTransfer.files);
-  for (const b of parsedBins) addRepairSlot(b);
+  await handleRepairFiles(e.dataTransfer.files);
 });
 
 $("btn-run-repair").addEventListener("click", () => {
   try {
-    const g = activeGeom();
     const strategy = $("repair-strategy").value;
-    const ps = g.pageSize || (state.repairSlots[0].geom ? state.repairSlots[0].geom.pageSize : 0);
+    const slotWithGeom = state.repairSlots.find((s) => s.geom && s.geom.pageSize);
+    const ps = (slotWithGeom && slotWithGeom.geom.pageSize) || activeGeom().pageSize || 0;
     const res = repairDumps(state.repairSlots, { pageSize: ps, strategy });
     state.repairResult = res;
     $("repair-summary").textContent =
@@ -1658,7 +2368,20 @@ $("btn-run-repair").addEventListener("click", () => {
       const actTd = document.createElement("td");
       const btn = makeEl("button", "btn-sm", "Hex");
       btn.type = "button";
-      btn.addEventListener("click", () => jumpToHexOffset(s.offset));
+      btn.addEventListener("click", async () => {
+        if (!state.dump || state.dump.data.length !== res.repairedData.length) {
+          const fallbackGeom = (slotWithGeom && slotWithGeom.geom) || activeGeom();
+          await setActiveDump({
+            name: "repaired.bin",
+            data: res.repairedData,
+            geom: fallbackGeom.pageSize ? fallbackGeom : null,
+            crcVerified: true,
+            badPages: [],
+            healedPages: [],
+          });
+        }
+        jumpToHexOffset(s.offset);
+      });
       actTd.appendChild(btn);
       tr.appendChild(actTd);
       frag.appendChild(tr);
@@ -1666,6 +2389,12 @@ $("btn-run-repair").addEventListener("click", () => {
     if (!samples.length) {
       const tr = document.createElement("tr");
       const td = makeEl("td", "muted", "All dumps are byte-identical.");
+      td.colSpan = 5;
+      tr.appendChild(td);
+      frag.appendChild(tr);
+    } else if (res.totalDifferences > samples.length) {
+      const tr = document.createElement("tr");
+      const td = makeEl("td", "muted", `Showing first ${samples.length} of ${res.totalDifferences.toLocaleString()} differing bytes. Download the report .txt for full details.`);
       td.colSpan = 5;
       tr.appendChild(td);
       frag.appendChild(tr);
@@ -1682,16 +2411,21 @@ $("btn-run-repair").addEventListener("click", () => {
 
 $("btn-load-repaired").addEventListener("click", async () => {
   if (!state.repairResult) return;
-  const g = activeGeom();
-  const fallbackGeom = state.repairSlots[0] && state.repairSlots[0].geom ? state.repairSlots[0].geom : g;
-  await setActiveDump({
-    name: "repaired.bin",
-    data: state.repairResult.repairedData,
-    geom: g.pageSize ? g : fallbackGeom,
-    badPages: [],
-    healedPages: [],
-  });
-  setStatus("Loaded repaired binary as active dump.");
+  try {
+    const slotWithGeom = state.repairSlots.find((s) => s.geom && s.geom.pageSize);
+    const geom = (slotWithGeom && slotWithGeom.geom) || activeGeom();
+    await setActiveDump({
+      name: "repaired.bin",
+      data: state.repairResult.repairedData,
+      geom: geom.pageSize ? geom : null,
+      crcVerified: true,
+      badPages: [],
+      healedPages: [],
+    });
+    setStatus("Loaded repaired binary as active dump.");
+  } catch (err) {
+    setStatus(`Load repaired failed: ${err.message}`);
+  }
 });
 $("btn-dl-repaired").addEventListener("click", () => {
   if (state.repairResult) downloadBlob("repaired.bin", state.repairResult.repairedData);
@@ -1700,21 +2434,42 @@ $("btn-dl-report").addEventListener("click", () => {
   if (state.repairResult) downloadBlob("comparison_report.txt", state.repairResult.reportText, "text/plain");
 });
 
-// ---- Triage & Carve ----
-$("btn-run-triage").addEventListener("click", () => refreshAllViewsForDump());
+// ---- Triage, Strings & Carve ----
+$("btn-run-triage").addEventListener("click", async () => {
+  try {
+    await refreshAllViewsForDump();
+    state.stringsDirty = false;
+    renderStringsTable();
+  } catch (err) {
+    setStatus(`Triage failed: ${err.message}`);
+  }
+});
 $("btn-dl-triage").addEventListener("click", () => {
   if (!state.triage || !state.dump) return;
   downloadBlob(`${state.dump.name}.triage.json`, JSON.stringify({
     name: state.dump.name,
     sha256: state.dump.sha256,
     ...state.triage,
+    partitions: state.enrichedSigs,
   }, null, 2), "application/json");
 });
 
-function openCarveDialog(offset = 0, label = "slice") {
+$("strings-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  state.stringsDirty = false;
+  renderStringsTable();
+});
+$("strings-minlen").addEventListener("change", () => {
+  state.stringsDirty = false;
+  renderStringsTable();
+});
+
+function openCarveDialog(offset = 0, label = "slice", suggestedLen = null) {
+  setDialogError("carve-dlg-error", "");
   $("carve-start").value = fmtHexOff(offset);
   const avail = state.dump ? Math.max(0, state.dump.data.length - offset) : 0;
-  $("carve-length").value = String(Math.min(avail, 65536));
+  const defLen = suggestedLen && suggestedLen > 0 ? Math.min(avail, suggestedLen) : Math.min(avail, 65536);
+  $("carve-length").value = String(defLen);
   const safe = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "slice";
   $("carve-name").value = `${safe}_0x${offset.toString(16)}.bin`;
   carveDialog.showModal();
@@ -1726,8 +2481,8 @@ $("carve-form").addEventListener("submit", (e) => {
   if (!state.dump) return;
   const off = parseFlexInt($("carve-start").value);
   const len = parseFlexInt($("carve-length").value);
-  if (!Number.isFinite(off) || !Number.isFinite(len) || off < 0 || len <= 0) {
-    setStatus("Enter valid start offset and positive length.");
+  if (!Number.isFinite(off) || !Number.isFinite(len) || off < 0 || off >= state.dump.data.length || len <= 0) {
+    setDialogError("carve-dlg-error", "Enter a valid start offset within the dump and a positive byte length.");
     return;
   }
   const slice = carveSlice(state.dump.data, off, len);
@@ -1739,14 +2494,21 @@ $("carve-form").addEventListener("submit", (e) => {
 
 // ---- Target UART Console ----
 function appendUartText(chunk) {
-  let str = typeof chunk === "string" ? chunk : dec.decode(chunk, { stream: true });
-  if ($("uart-ts").checked && str.length) {
-    const stamp = new Date().toISOString().slice(11, 23);
-    str = str.replace(/\n/g, `\n[${stamp}] `);
-    if (state.uartLineStart) str = `[${stamp}] ` + str;
-    state.uartLineStart = str.endsWith("\n");
+  const raw = typeof chunk === "string" ? chunk : state.uartDec.decode(chunk, { stream: true });
+  if (!raw.length) return;
+  const showTs = $("uart-ts").checked;
+  const stamp = showTs ? `[${new Date().toISOString().slice(11, 23)}] ` : "";
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (state.uartLineStart) {
+      if (showTs) out += stamp;
+      state.uartLineStart = false;
+    }
+    out += ch;
+    if (ch === "\n") state.uartLineStart = true;
   }
-  state.uartText += str;
+  state.uartText += out;
   if (state.uartText.length > UART_MAX_CHARS) {
     state.uartText = state.uartText.slice(state.uartText.length - UART_MAX_CHARS);
   }
@@ -1762,13 +2524,17 @@ function appendUartText(chunk) {
 
 $("btn-uart-enter").addEventListener("click", async () => {
   try {
+    state.uartDec = new TextDecoder();
     setStatus("Entering Target UART bridge ('U')...");
     await serial.enterUartBridge(
       (chunk) => appendUartText(chunk),
-      (err) => setStatus(`UART stream error: ${err.message}`),
+      (err) => {
+        updateConnectionUi();
+        setStatus(`UART stream ended: ${err.message}`);
+      },
     );
     updateConnectionUi();
-    setStatus("Target UART bridge active (115200 8N1). Click Exit (Ctrl+]) to return.");
+    setStatus("Target UART bridge active (115200 8N1). Press Ctrl+] or click Exit to return.");
   } catch (err) {
     updateConnectionUi();
     setStatus(`Failed to enter UART bridge: ${err.message}`);
@@ -1778,6 +2544,7 @@ $("btn-uart-enter").addEventListener("click", async () => {
 $("btn-uart-exit").addEventListener("click", async () => {
   try {
     await serial.exitUartBridge();
+    state.uartDec = new TextDecoder();
     updateConnectionUi();
     setStatus("Exited UART bridge cleanly.");
   } catch (err) {
@@ -1789,19 +2556,31 @@ $("btn-uart-exit").addEventListener("click", async () => {
 $("uart-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!serial.inUartBridge) return;
-  const text = $("uart-input").value;
-  const eolRaw = $("uart-eol").value;
-  const eol = eolRaw === "\\r\\n" ? "\r\n" : eolRaw === "\\n" ? "\n" : eolRaw === "\\r" ? "\r" : "";
-  await serial.writeUart(enc.encode(text + eol));
-  $("uart-input").value = "";
+  try {
+    const text = $("uart-input").value;
+    const eolRaw = $("uart-eol").value;
+    const eol = eolRaw === "\\r\\n" ? "\r\n" : eolRaw === "\\n" ? "\n" : eolRaw === "\\r" ? "\r" : "";
+    await serial.writeUart(enc.encode(text + eol));
+    $("uart-input").value = "";
+  } catch (err) {
+    updateConnectionUi();
+    setStatus(`UART write failed: ${err.message}`);
+  }
 });
 
 $("btn-uart-ctrlc").addEventListener("click", async () => {
-  if (serial.inUartBridge) await serial.writeUart(new Uint8Array([0x03]));
+  if (!serial.inUartBridge) return;
+  try {
+    await serial.writeUart(new Uint8Array([0x03]));
+  } catch (err) {
+    updateConnectionUi();
+    setStatus(`UART Ctrl+C failed: ${err.message}`);
+  }
 });
 $("btn-uart-clear").addEventListener("click", () => {
   state.uartText = "";
   state.uartLineStart = true;
+  state.uartDec = new TextDecoder();
   $("uart-log").textContent = "";
 });
 $("btn-uart-export").addEventListener("click", () => {
@@ -1811,33 +2590,48 @@ $("btn-uart-export").addEventListener("click", () => {
 // ---- Global drag-and-drop & keyboard shortcuts ----
 let dragDepth = 0;
 const dropOverlay = $("global-drop-overlay");
+const clearDropOverlay = () => {
+  dragDepth = 0;
+  dropOverlay.hidden = true;
+};
+
 window.addEventListener("dragenter", (e) => {
   if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+  if (e.target.closest && e.target.closest("#repair-dropzone")) return;
   dragDepth++;
   dropOverlay.hidden = false;
 });
 window.addEventListener("dragover", (e) => {
   if (!e.dataTransfer || !e.dataTransfer.types.includes("Files")) return;
+  if (e.target.closest && e.target.closest("#repair-dropzone")) {
+    dropOverlay.hidden = true;
+    return;
+  }
   e.preventDefault();
 });
 window.addEventListener("dragleave", () => {
   dragDepth = Math.max(0, dragDepth - 1);
   if (dragDepth === 0) dropOverlay.hidden = true;
 });
+window.addEventListener("dragend", clearDropOverlay);
+window.addEventListener("blur", clearDropOverlay);
 window.addEventListener("drop", async (e) => {
   if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
   if (e.target.closest && e.target.closest("#repair-dropzone")) {
-    dragDepth = 0;
-    dropOverlay.hidden = true;
+    clearDropOverlay();
     return;
   }
   e.preventDefault();
-  dragDepth = 0;
-  dropOverlay.hidden = true;
+  clearDropOverlay();
   await loadFilesBatch(e.dataTransfer.files);
 });
 
 window.addEventListener("keydown", (e) => {
+  if (serial.inUartBridge && e.ctrlKey && e.key === "]") {
+    e.preventDefault();
+    $("btn-uart-exit").click();
+    return;
+  }
   const tag = (e.target && e.target.tagName) || "";
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-6]$/.test(e.key)) {
@@ -1849,13 +2643,12 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    const active = tabs.find((t) => t.getAttribute("aria-selected") === "true");
     const map = {
       "tab-identify": "db-search",
       "tab-hex": "hex-search",
       "tab-triage": "strings-filter",
     };
-    const targetId = active && map[active.id];
+    const targetId = map[activeTabId()];
     if (targetId) {
       e.preventDefault();
       $(targetId).focus();
@@ -1866,9 +2659,14 @@ window.addEventListener("keydown", (e) => {
 // ---- Init ----
 if (!("serial" in navigator)) {
   $("browser-warning").hidden = false;
-  $("btn-connect").disabled = true;
 }
 renderBusDiagnostics();
 renderBookmarks();
 updateConnectionUi();
 loadCatalog();
+probeBridgeServer().then((info) => {
+  if (info) {
+    $("browser-warning").hidden = true;
+    setStatus(`Ready (Companion Bridge v${info.version} active — connect via USB WebSerial, Bridge Serial, or WiFi TCP).`);
+  }
+});

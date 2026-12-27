@@ -6,6 +6,7 @@ import {
   extractStrings,
   findPattern,
   generateDemoDump,
+  inspectPartitions,
   majorityBytes,
   markerPages,
   parseSearchBytes,
@@ -235,4 +236,97 @@ test("generateDemoDump produces valid 2-plane NAND image with signatures, BBM, a
 
   const strs = extractStrings(demo.data, { minLen: 8, filter: "OpenFlash" });
   assert.ok(strs.totalMatches >= 2);
+});
+
+test("repairDumps CRC-guided votes across multiple CRC-good copies and flags 2-file ties", () => {
+  const pageSize = 8;
+  const p0 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  // Copy 0 has a transport-valid on-chip flip at byte 2 (page 0), while copies 1 & 2 agree.
+  // Copy 2 has a bad transport CRC on page 1.
+  const d0 = new Uint8Array(p0); d0[2] = 0xee;
+  const d1 = new Uint8Array(p0);
+  const d2 = new Uint8Array(p0); d2[10] = 0xdd;
+
+  const res3 = repairDumps([
+    { name: "d0", data: d0, badPages: [] },
+    { name: "d1", data: d1, badPages: [] },
+    { name: "d2", data: d2, badPages: [1] },
+  ], { pageSize, strategy: "auto" });
+  assert.equal(res3.strategy, "crc-guided");
+  assert.equal(res3.repairedData[2], 3); // 2-of-3 CRC-good majority beats d0's corrupted byte!
+  assert.equal(res3.repairedData[10], 11);
+
+  // 2-file disagreement where both are CRC-good on page 0 must be marked unresolved
+  const res2 = repairDumps([
+    { name: "a", data: d0, badPages: [] },
+    { name: "b", data: d2, badPages: [1] },
+  ], { pageSize, strategy: "auto" });
+  assert.equal(res2.unresolvable, 1);
+  assert.equal(res2.diffSamples.find((s) => s.offset === 2).resolved, false);
+});
+
+test("scanBadBlocks rejects spareSize >= pageSize and extractStrings caps huge runs", () => {
+  assert.throws(() => scanBadBlocks(new Uint8Array(32), { pageSize: 16, spareSize: 16, pagesPerBlock: 2 }), /Invalid spareSize/);
+
+  const huge = new Uint8Array(2048).fill(0x41); // 2 KiB of 'A'
+  const out = extractStrings(huge, { minLen: 6, maxRunLen: 64 });
+  assert.equal(out.totalMatches, 1);
+  assert.equal(out.items[0].text.length, 65); // 64 chars + ellipsis
+});
+
+test("inspectPartitions decodes uImage, SquashFS, FDT, ELF, and UBI# headers", () => {
+  const buf = new Uint8Array(4096).fill(0xff);
+  const dv = new DataView(buf.buffer);
+  const enc = new TextEncoder();
+
+  // 0x000: uImage (dataSize = 1024 -> exactSize = 1088)
+  buf.set([0x27, 0x05, 0x19, 0x56], 0);
+  dv.setUint32(12, 1024, false);
+  dv.setUint32(16, 0x80008000, false);
+  dv.setUint32(20, 0x80008000, false);
+  buf[29] = 2; // ARM
+  buf[31] = 1; // gzip
+  buf.set(enc.encode("Linux-5.15\0"), 32);
+
+  // 0x600: SquashFS LE (bytes_used = 512)
+  buf.set([0x68, 0x73, 0x71, 0x73], 0x600);
+  dv.setUint32(0x604, 42, true);
+  dv.setUint32(0x60c, 131072, true);
+  dv.setUint16(0x614, 4, true); // xz
+  dv.setUint16(0x61c, 4, true);
+  dv.setUint16(0x61e, 0, true);
+  dv.setUint32(0x628, 512, true);
+  dv.setUint32(0x62c, 0, true);
+
+  // 0xA00: FDT / DTB (totalsize = 256, ver = 17)
+  buf.set([0xd0, 0x0d, 0xfe, 0xed], 0xa00);
+  dv.setUint32(0xa04, 256, false);
+  dv.setUint32(0xa14, 17, false);
+
+  // 0xC00: ELF 32-bit LE ARM
+  buf.set([0x7f, 0x45, 0x4c, 0x46, 1, 1], 0xc00);
+  dv.setUint16(0xc12, 40, true);
+
+  // 0xE00: UBI# EC v1, ec=7
+  buf.set([0x55, 0x42, 0x49, 0x23, 1], 0xe00);
+  dv.setUint32(0xe08, 0, false);
+  dv.setUint32(0xe0c, 7, false);
+  dv.setUint32(0xe10, 2048, false);
+  dv.setUint32(0xe14, 4096, false);
+
+  const enriched = inspectPartitions(buf, [
+    { offset: 0, name: "U-Boot uImage", description: "" },
+    { offset: 0x600, name: "SquashFS (LE)", description: "" },
+    { offset: 0xa00, name: "FDT / DTB", description: "" },
+    { offset: 0xc00, name: "ELF", description: "" },
+    { offset: 0xe00, name: "UBI#", description: "" },
+  ]);
+  assert.equal(enriched[0].exactSize, 1088);
+  assert.match(enriched[0].summary, /Linux-5\.15.*ARM\/gzip/);
+  assert.equal(enriched[1].exactSize, 512);
+  assert.match(enriched[1].summary, /v4\.0.*xz.*42 inodes/);
+  assert.equal(enriched[2].exactSize, 256);
+  assert.match(enriched[2].summary, /Device Tree v17/);
+  assert.match(enriched[3].summary, /32-bit LE.*ARM/);
+  assert.match(enriched[4].summary, /erase_cnt=7/);
 });

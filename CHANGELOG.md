@@ -6,7 +6,37 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Option 2 — OpenFlash Studio Companion Bridge (`tools/studio_server.py`).**
+  Pure Python 3 standard-library HTTP + RFC 6455 binary WebSocket bridge
+  (`/ws/tcp` for WiFi `esp-dumper.local:3333`, `/ws/serial` for local USB-CDC
+  in any browser including Firefox/Safari, `/api/status`, `/api/ports`,
+  `/api/probe`). Strictly bound to `127.0.0.1` by default with Host/Origin/
+  `Sec-Fetch-Site` enforcement and path-traversal protection (`tests/test_studio_server.py`).
+- **Pin-continuity & clip-contact self-test (`src/pin_diag.*`, `src/pin_diag_esp.*`, menu `[D]`).**
+  Non-destructive weak-pull-only (zero `OUTPUT` drive, zero rising `SCLK` while
+  `CS#` LOW) continuity/short probe across `CS#`/`CLK`/`D0..D3`, honoring
+  Carrier v2.1 `U3` (`OK_UNIDIR`) and `U4` `TXS0104E` 10 kΩ pull-ups
+  (`OK_TXS_PU`/`NO_TXS_PU`), covered by `test/test_pin_diag/` Unity tests and
+  wired into OpenFlash Studio Tab 1.
+- **OpenFlash Studio v2.0 (`web/`).** Added Companion Bridge connect dialog
+  (WiFi TCP + Bridge Serial), Tab 1 Pin Self-Test cards, Tab 2 quick dump
+  presets & live `V_TGT`/`VBAT` rail sparkline, Tab 3 interactive per-page
+  OOB/ECC layout visualizer, and Tab 5 partition/archive header inspector
+  (`U-Boot uImage`, `SquashFS`, `FDT/DTB`, `UBI#`, `ELF`) with 1-click exact
+  **"Carve full"** downloads.
+
 ### Fixed
+- **OpenFlash Studio (`web/`) exhaustive audit & fixes (22 bugs resolved).**
+  Fixed `'X'` range-dump healing offset & null-`geom` crash, Canvas2D
+  `light-dark(...)` color resolution, 3-byte JEDEC auto-matching (`id_flags & 1`),
+  offline profile geometry override, `repairDumps` CRC-guided majority voting,
+  `info.maxPageSize` display, light-mode SVG pin contrast & viewBox clipping,
+  `SerialClient` `disconnect` event / state reset / `bridge-serial` UART
+  deadlock / cumulative `readUntilSentinel` discard / 35 s menu wait, HiDPI
+  canvases, entropy midpoint alignment, deferred `extractStrings`, UART
+  timestamps & `Ctrl+]`, inline `<dialog>` error alerts, and WCAG AA dark-mode
+  contrast.
 - **Live ESP32-S3 Super Mini USB-Serial connection bugs (`src/main.cpp`,
   `src/wifi_transport.cpp`, `src/nand_driver.cpp`, `web/serial_client.js`).**
   - Intercept `"NBIN"` and `"SERP"` binary knocks directly inside `config_menu()`

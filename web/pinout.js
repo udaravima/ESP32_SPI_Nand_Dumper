@@ -25,7 +25,7 @@ function makeBaseSvg(titleText, viewW, viewH) {
 }
 
 function buildCarrierJ2() {
-  const svg = makeBaseSvg("Carrier v2.1 J2 2x4 target header and J5 UART header pinout", 560, 240);
+  const svg = makeBaseSvg("Carrier v2.1 J2 2x4 target header and J5 UART header pinout", 610, 240);
   svg.appendChild(el("rect", { x: 165, y: 36, width: 170, height: 156, rx: 10, class: "svg-body" }));
   svg.appendChild(el("text", { x: 250, y: 214, "text-anchor": "middle", class: "svg-title" }, "J2 2×4 Target Header (Top View)"));
   svg.appendChild(el("text", { x: 250, y: 231, "text-anchor": "middle", class: "svg-sub" }, "Note: J6 is BAT_LINK (1×2 VBAT/GND), not UART"));
@@ -59,8 +59,8 @@ function buildCarrierJ2() {
   });
 
   // J5 Target UART box on the right (1x3: TX, RX, GND)
-  svg.appendChild(el("rect", { x: 472, y: 52, width: 74, height: 124, rx: 8, class: "svg-body" }));
-  svg.appendChild(el("text", { x: 509, y: 42, "text-anchor": "middle", class: "svg-title" }, "J5 UART"));
+  svg.appendChild(el("rect", { x: 516, y: 52, width: 82, height: 124, rx: 8, class: "svg-body" }));
+  svg.appendChild(el("text", { x: 557, y: 42, "text-anchor": "middle", class: "svg-title" }, "J5 UART"));
   const uart = [
     { label: "1 TX·IO43", kind: "io" },
     { label: "2 RX·IO44", kind: "io" },
@@ -68,19 +68,19 @@ function buildCarrierJ2() {
   ];
   uart.forEach((u, i) => {
     const cy = 78 + i * 35;
-    svg.appendChild(el("circle", { cx: 509, cy, r: 7, class: `svg-pin svg-pin-${u.kind}` }));
-    svg.appendChild(el("text", { x: 509, y: cy + 20, "text-anchor": "middle", class: "svg-sub" }, u.label));
+    svg.appendChild(el("circle", { cx: 557, cy, r: 7, class: `svg-pin svg-pin-${u.kind}` }));
+    svg.appendChild(el("text", { x: 557, y: cy + 20, "text-anchor": "middle", class: "svg-sub" }, u.label));
   });
   return svg;
 }
 
 function buildSoic8Spi() {
-  const svg = makeBaseSvg("SOIC-8 and WSON-8 SPI NAND / NOR clip pinout", 520, 240);
-  svg.appendChild(el("rect", { x: 185, y: 36, width: 150, height: 162, rx: 8, class: "svg-body" }));
-  svg.appendChild(el("circle", { cx: 208, cy: 56, r: 6, class: "svg-dot" }));
-  svg.appendChild(el("text", { x: 260, y: 122, "text-anchor": "middle", class: "svg-chip-title" }, "SOIC-8 / WSON-8"));
-  svg.appendChild(el("text", { x: 260, y: 140, "text-anchor": "middle", class: "svg-sub" }, "SPI NAND / NOR"));
-  svg.appendChild(el("text", { x: 260, y: 222, "text-anchor": "middle", class: "svg-title" }, "Keep clip wires short (< 10 cm) for 10–20 MHz reads"));
+  const svg = makeBaseSvg("SOIC-8 and WSON-8 SPI NAND / NOR clip pinout", 560, 240);
+  svg.appendChild(el("rect", { x: 205, y: 36, width: 150, height: 162, rx: 8, class: "svg-body" }));
+  svg.appendChild(el("circle", { cx: 228, cy: 56, r: 6, class: "svg-dot" }));
+  svg.appendChild(el("text", { x: 280, y: 122, "text-anchor": "middle", class: "svg-chip-title" }, "SOIC-8 / WSON-8"));
+  svg.appendChild(el("text", { x: 280, y: 140, "text-anchor": "middle", class: "svg-sub" }, "SPI NAND / NOR"));
+  svg.appendChild(el("text", { x: 280, y: 222, "text-anchor": "middle", class: "svg-title" }, "Keep clip wires short (< 10 cm) for 10–20 MHz reads"));
 
   const left = [
     { num: 1, label: "CS# → GPIO10", kind: "cs" },
@@ -97,26 +97,26 @@ function buildSoic8Spi() {
 
   left.forEach((p, i) => {
     const cy = 62 + i * 38;
-    svg.appendChild(el("rect", { x: 165, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
-    svg.appendChild(el("text", { x: 199, y: cy + 4, "text-anchor": "start", class: "svg-pnum" }, String(p.num)));
-    svg.appendChild(el("text", { x: 155, y: cy + 4, "text-anchor": "end", class: "svg-label" }, p.label));
+    svg.appendChild(el("rect", { x: 185, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
+    svg.appendChild(el("text", { x: 219, y: cy + 4, "text-anchor": "start", class: "svg-pnum-body" }, String(p.num)));
+    svg.appendChild(el("text", { x: 175, y: cy + 4, "text-anchor": "end", class: "svg-label" }, p.label));
   });
   right.forEach((p, i) => {
     const cy = 62 + i * 38;
-    svg.appendChild(el("rect", { x: 335, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
-    svg.appendChild(el("text", { x: 321, y: cy + 4, "text-anchor": "end", class: "svg-pnum" }, String(p.num)));
-    svg.appendChild(el("text", { x: 365, y: cy + 4, "text-anchor": "start", class: "svg-label" }, p.label));
+    svg.appendChild(el("rect", { x: 355, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
+    svg.appendChild(el("text", { x: 341, y: cy + 4, "text-anchor": "end", class: "svg-pnum-body" }, String(p.num)));
+    svg.appendChild(el("text", { x: 385, y: cy + 4, "text-anchor": "start", class: "svg-label" }, p.label));
   });
   return svg;
 }
 
 function buildI2cEeprom() {
-  const svg = makeBaseSvg("I2C 24xx serial EEPROM SOIC-8 pinout", 520, 240);
-  svg.appendChild(el("rect", { x: 185, y: 36, width: 150, height: 162, rx: 8, class: "svg-body" }));
-  svg.appendChild(el("circle", { cx: 208, cy: 56, r: 6, class: "svg-dot" }));
-  svg.appendChild(el("text", { x: 260, y: 122, "text-anchor": "middle", class: "svg-chip-title" }, "24xx EEPROM"));
-  svg.appendChild(el("text", { x: 260, y: 140, "text-anchor": "middle", class: "svg-sub" }, "I2C (0x50–0x57)"));
-  svg.appendChild(el("text", { x: 260, y: 222, "text-anchor": "middle", class: "svg-title" }, "4.7 kΩ pull-ups required on SDA (D0) and SCL (CLK)"));
+  const svg = makeBaseSvg("I2C 24xx serial EEPROM SOIC-8 pinout", 560, 240);
+  svg.appendChild(el("rect", { x: 205, y: 36, width: 150, height: 162, rx: 8, class: "svg-body" }));
+  svg.appendChild(el("circle", { cx: 228, cy: 56, r: 6, class: "svg-dot" }));
+  svg.appendChild(el("text", { x: 280, y: 122, "text-anchor": "middle", class: "svg-chip-title" }, "24xx EEPROM"));
+  svg.appendChild(el("text", { x: 280, y: 140, "text-anchor": "middle", class: "svg-sub" }, "I2C (0x50–0x57)"));
+  svg.appendChild(el("text", { x: 280, y: 222, "text-anchor": "middle", class: "svg-title" }, "4.7 kΩ pull-ups required on SDA (D0) and SCL (CLK)"));
 
   const left = [
     { num: 1, label: "A0 (tie GND/VCC)", kind: "gnd" },
@@ -133,15 +133,15 @@ function buildI2cEeprom() {
 
   left.forEach((p, i) => {
     const cy = 62 + i * 38;
-    svg.appendChild(el("rect", { x: 165, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
-    svg.appendChild(el("text", { x: 199, y: cy + 4, "text-anchor": "start", class: "svg-pnum" }, String(p.num)));
-    svg.appendChild(el("text", { x: 155, y: cy + 4, "text-anchor": "end", class: "svg-label" }, p.label));
+    svg.appendChild(el("rect", { x: 185, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
+    svg.appendChild(el("text", { x: 219, y: cy + 4, "text-anchor": "start", class: "svg-pnum-body" }, String(p.num)));
+    svg.appendChild(el("text", { x: 175, y: cy + 4, "text-anchor": "end", class: "svg-label" }, p.label));
   });
   right.forEach((p, i) => {
     const cy = 62 + i * 38;
-    svg.appendChild(el("rect", { x: 335, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
-    svg.appendChild(el("text", { x: 321, y: cy + 4, "text-anchor": "end", class: "svg-pnum" }, String(p.num)));
-    svg.appendChild(el("text", { x: 365, y: cy + 4, "text-anchor": "start", class: "svg-label" }, p.label));
+    svg.appendChild(el("rect", { x: 355, y: cy - 8, width: 20, height: 16, rx: 2, class: `svg-pin svg-pin-${p.kind}` }));
+    svg.appendChild(el("text", { x: 341, y: cy + 4, "text-anchor": "end", class: "svg-pnum-body" }, String(p.num)));
+    svg.appendChild(el("text", { x: 385, y: cy + 4, "text-anchor": "start", class: "svg-label" }, p.label));
   });
   return svg;
 }

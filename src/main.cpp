@@ -19,6 +19,7 @@
 #include "config_store.h"
 #include "sys_info.h"
 #include "hat_ctrl_esp.h"
+#include "pin_diag_esp.h"
 
 #define MAX_PAGE_SIZE 8192  // upper bound for buffer/transfer sizing
 // Session timeouts: how long a connected client may sit between commands, and
@@ -346,6 +347,7 @@ void show_menu() {
                     g_active.dev_addr_bits ? " + carried bits" : "");
     Serial.printf( "  [6] Verify Reads:    %s\n", cfg_verify ? "ON" : "OFF");
     Serial.printf( "  [7] Max Retries:     %d\n", cfg_max_retries);
+    Serial.println("  [D] Pin-continuity self-test (weak-pull, CS# safe)");
     Serial.println("  ----------------------------------------");
     Serial.println("  [S] START dump with above settings");
     Serial.println("========================================");
@@ -355,6 +357,7 @@ void show_menu() {
   Serial.println("  -- SPI --");
   Serial.printf( "  [4] SPI Clock (Hz):  %d\n", cfg_spi_clock_hz);
   Serial.println("  [K] Auto-calibrate SPI clock (1..40 MHz ladder)");
+  Serial.println("  [D] Pin-continuity self-test (weak-pull, CS# safe)");
   Serial.printf( "  [5] Read Mode:       %s\n",
                  cfg_read_mode == NAND_READ_QUAD ? "Quad x4" : "Single x1");
   Serial.printf( "  [6] Verify Reads:    %s\n", cfg_verify ? "ON" : "OFF");
@@ -542,14 +545,22 @@ void config_menu() {
         else Serial.println("  [!] Only one chip matches this ID");
         break;
       case '1':
-        Serial.print("  Enter new SSID: ");
+        Serial.print("  Enter new SSID (or '-' to clear): ");
         { String v = read_serial_line();
-          if (v.length() > 0) strncpy(cfg_ssid, v.c_str(), sizeof(cfg_ssid) - 1); }
+          if (v == "-") { cfg_ssid[0] = '\0'; }
+          else if (v.length() > 0) {
+            strncpy(cfg_ssid, v.c_str(), sizeof(cfg_ssid) - 1);
+            cfg_ssid[sizeof(cfg_ssid) - 1] = '\0';
+          } }
         break;
       case '2':
-        Serial.print("  Enter new Password: ");
+        Serial.print("  Enter new Password (or '-' to clear): ");
         { String v = read_serial_line();
-          if (v.length() > 0) strncpy(cfg_pass, v.c_str(), sizeof(cfg_pass) - 1); }
+          if (v == "-") { cfg_pass[0] = '\0'; }
+          else if (v.length() > 0) {
+            strncpy(cfg_pass, v.c_str(), sizeof(cfg_pass) - 1);
+            cfg_pass[sizeof(cfg_pass) - 1] = '\0';
+          } }
         break;
       case '3':
         Serial.print("  Enter new TCP Port: ");
@@ -582,6 +593,9 @@ void config_menu() {
         break;
       case 'K':
         auto_calibrate_clock();
+        break;
+      case 'D':
+        pin_diag_esp_run(cfg_i2c_hz, NULL);
         break;
 #ifdef BOARD_S3_SUPERMINI
       case 'V':

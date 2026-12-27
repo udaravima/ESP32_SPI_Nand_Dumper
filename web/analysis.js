@@ -26,6 +26,9 @@ export function scanBadBlocks(data, { pageSize, spareSize, pagesPerBlock, bbm = 
   if (!pageSize || !pagesPerBlock) {
     throw new Error("pageSize and pagesPerBlock are required");
   }
+  if (spareSize < 0 || spareSize >= pageSize) {
+    throw new Error(`Invalid spareSize (${spareSize}) for pageSize (${pageSize})`);
+  }
   const totalPages = Math.floor(data.length / pageSize);
   const totalBlocks = Math.ceil(totalPages / pagesPerBlock);
   if (!spareSize) {
@@ -285,15 +288,13 @@ export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
     const totalPages = totalSize / pageSize;
     for (let p = 0; p < totalPages; p++) {
       const pOff = p * pageSize;
-      let src = -1;
+      const goodIdx = [];
       for (let f = 0; f < numFiles; f++) {
-        if (!badSets[f].has(p)) {
-          src = f;
-          break;
-        }
+        if (!badSets[f].has(p)) goodIdx.push(f);
       }
-      if (src >= 0) {
+      if (goodIdx.length === 1) {
         takenGoodPages++;
+        const src = goodIdx[0];
         repairedData.set(dumps[src].data.subarray(pOff, pOff + pageSize), pOff);
         for (let i = 0; i < pageSize; i++) {
           const absOff = pOff + i;
@@ -311,6 +312,43 @@ export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
             totalDifferences++;
             if (diffSamples.length < MAX_DIFF_SAMPLES) {
               diffSamples.push({ offset: absOff, values: byteVals.slice(), result: outVal, resolved: true });
+            }
+          }
+        }
+      } else if (goodIdx.length > 1) {
+        // Multiple CRC-good copies: vote across ONLY the CRC-good copies so a
+        // single on-chip read flip in copy 0 cannot beat a majority in copies 1..N.
+        takenGoodPages++;
+        const goodVals = new Array(goodIdx.length);
+        for (let i = 0; i < pageSize; i++) {
+          const absOff = pOff + i;
+          for (let g = 0; g < goodIdx.length; g++) {
+            goodVals[g] = dumps[goodIdx[g]].data[absOff];
+          }
+          const res = resolveConsensusByte(goodVals, counts, touched);
+          repairedData[absOff] = res.value;
+          let anyDiff = false;
+          for (let f = 0; f < numFiles; f++) {
+            const bv = dumps[f].data[absOff];
+            byteVals[f] = bv;
+            if (bv !== res.value) {
+              perFileErrors[f]++;
+              anyDiff = true;
+            }
+          }
+          if (anyDiff) {
+            totalDifferences++;
+            if (!res.agreed) {
+              if (res.resolved) majorityFixes++;
+              else unresolvable++;
+            }
+            if (diffSamples.length < MAX_DIFF_SAMPLES) {
+              diffSamples.push({
+                offset: absOff,
+                values: byteVals.slice(),
+                result: res.value,
+                resolved: res.agreed ? true : res.resolved,
+              });
             }
           }
         }
@@ -537,30 +575,34 @@ export function parseSearchBytes(query, mode = "hex") {
   return out;
 }
 
-export function extractStrings(data, { minLen = 6, maxResults = 500, filter = "" } = {}) {
+export function extractStrings(data, { minLen = 6, maxResults = 500, filter = "", maxRunLen = 512 } = {}) {
   const min = Math.max(2, Math.floor(minLen));
   const cap = Math.max(1, Math.floor(maxResults));
+  const runCap = Math.max(min, Math.floor(maxRunLen));
   const q = (filter || "").trim().toLowerCase();
+  const td = new TextDecoder("ascii");
   const items = [];
   let totalMatches = 0;
   let runStart = -1;
 
-  const isPrintable = (b) => (b >= 0x20 && b <= 0x7e) || b === 0x09;
-
   for (let i = 0; i <= data.length; i++) {
-    const ok = i < data.length && isPrintable(data[i]);
+    const b = i < data.length ? data[i] : 0;
+    const ok = i < data.length && ((b >= 0x20 && b <= 0x7e) || b === 0x09);
     if (ok) {
       if (runStart < 0) runStart = i;
       continue;
     }
     if (runStart >= 0 && i - runStart >= min) {
-      // Build string strictly from the bounded run.
-      let s = "";
-      for (let k = runStart; k < i; k++) s += String.fromCharCode(data[k]);
-      if (!q || s.toLowerCase().includes(q)) {
+      if (!q && items.length >= cap) {
         totalMatches++;
-        if (items.length < cap) {
-          items.push({ offset: runStart, text: s });
+      } else {
+        const end = Math.min(i, runStart + runCap);
+        const s = td.decode(data.subarray(runStart, end));
+        if (!q || s.toLowerCase().includes(q)) {
+          totalMatches++;
+          if (items.length < cap) {
+            items.push({ offset: runStart, text: i > end ? `${s}…` : s });
+          }
         }
       }
     }
@@ -568,6 +610,75 @@ export function extractStrings(data, { minLen = 6, maxResults = 500, filter = ""
   }
 
   return { totalMatches, items };
+}
+
+const SQUASHFS_COMP = { 1: "gzip", 2: "lzma", 3: "lzo", 4: "xz", 5: "lz4", 6: "zstd" };
+const UIMAGE_ARCH = { 2: "ARM", 3: "x86", 5: "MIPS", 7: "PowerPC", 22: "ARM64", 26: "RISC-V" };
+const UIMAGE_COMP = { 0: "none", 1: "gzip", 2: "bzip2", 3: "lzma", 4: "lzo", 5: "lz4" };
+const ELF_MACHINE = { 3: "x86", 8: "MIPS", 20: "PowerPC", 40: "ARM", 62: "x86-64", 183: "AArch64", 243: "RISC-V" };
+
+export function inspectPartitions(data, signatures = []) {
+  const td = new TextDecoder("ascii");
+  const availAt = (off) => Math.max(0, data.length - off);
+
+  return signatures.map((sig) => {
+    const off = sig.offset;
+    const rem = availAt(off);
+    const dv = rem >= 4 ? new DataView(data.buffer, data.byteOffset + off, rem) : null;
+    let summary = sig.description || "";
+    let exactSize = null;
+
+    if (sig.name === "U-Boot uImage" && dv && rem >= 64) {
+      const dataSize = dv.getUint32(12, false);
+      const loadAddr = dv.getUint32(16, false);
+      const entryAddr = dv.getUint32(20, false);
+      const arch = UIMAGE_ARCH[data[off + 29]] || `arch#${data[off + 29]}`;
+      const comp = UIMAGE_COMP[data[off + 31]] || `comp#${data[off + 31]}`;
+      const rawName = data.subarray(off + 32, off + 64);
+      const nul = rawName.indexOf(0);
+      const nameStr = td.decode(nul >= 0 ? rawName.subarray(0, nul) : rawName).replace(/[^\x20-\x7e]/g, "").trim();
+      const total = 64 + dataSize;
+      if (dataSize > 0 && total <= rem) exactSize = total;
+      summary = `${nameStr || "uImage"} · ${arch}/${comp} · data ${dataSize.toLocaleString()} B · load 0x${loadAddr.toString(16)} entry 0x${entryAddr.toString(16)}`;
+    } else if ((sig.name === "SquashFS (LE)" || sig.name === "SquashFS (BE)") && dv && rem >= 48) {
+      const le = sig.name === "SquashFS (LE)";
+      const inodes = dv.getUint32(4, le);
+      const blkSize = dv.getUint32(12, le);
+      const compId = dv.getUint16(20, le);
+      const major = dv.getUint16(28, le);
+      const minor = dv.getUint16(30, le);
+      const lo = dv.getUint32(le ? 40 : 44, le);
+      const hi = dv.getUint32(le ? 44 : 40, le);
+      const bytesUsed = hi * 4294967296 + lo;
+      if (bytesUsed >= 96 && bytesUsed <= rem) exactSize = bytesUsed;
+      const comp = SQUASHFS_COMP[compId] || `comp#${compId}`;
+      summary = `v${major}.${minor} · ${comp} · ${inodes.toLocaleString()} inodes · blk ${blkSize.toLocaleString()} B${bytesUsed ? ` · ${bytesUsed.toLocaleString()} B` : ""}`;
+    } else if (sig.name === "FDT / DTB" && dv && rem >= 24) {
+      const totalSize = dv.getUint32(4, false);
+      const ver = dv.getUint32(20, false);
+      if (totalSize >= 40 && totalSize <= rem) exactSize = totalSize;
+      summary = `Device Tree v${ver} · ${totalSize.toLocaleString()} B`;
+    } else if (sig.name === "ELF" && dv && rem >= 20) {
+      const bits = data[off + 4] === 2 ? "64-bit" : data[off + 4] === 1 ? "32-bit" : "?";
+      const le = data[off + 5] === 1;
+      const mach = ELF_MACHINE[dv.getUint16(18, le)] || `e_machine#${dv.getUint16(18, le)}`;
+      summary = `ELF ${bits} ${le ? "LE" : "BE"} · ${mach}`;
+    } else if (sig.name === "UBI#" && dv && rem >= 24) {
+      const ver = data[off + 4];
+      const ecHi = dv.getUint32(8, false);
+      const ecLo = dv.getUint32(12, false);
+      const ec = ecHi * 4294967296 + ecLo;
+      const vidOff = dv.getUint32(16, false);
+      const dataOff = dv.getUint32(20, false);
+      summary = `UBI EC v${ver} · erase_cnt=${ec} · vid=+0x${vidOff.toString(16)} data=+0x${dataOff.toString(16)}`;
+    }
+
+    return {
+      ...sig,
+      summary,
+      exactSize,
+    };
+  });
 }
 
 export function generateDemoDump() {
