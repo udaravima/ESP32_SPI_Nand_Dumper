@@ -154,6 +154,9 @@
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-label-light { display: inline; }
 
 *, *::before, *::after { box-sizing: border-box; }
+/* A class that sets `display` would otherwise win over the hidden attribute.
+   "until-found" is left alone: the browser needs that content's box. */
+[hidden]:not([hidden="until-found"]) { display: none !important; }
 
 body {
   margin: 0;
@@ -366,6 +369,11 @@ main {
 .panels > [role="tabpanel"] {
   grid-area: 1 / 1;
 }
+/* hidden="until-found" hides the content but keeps the box, and the panels share
+   one grid cell: without this the last panel swallows every click on the others. */
+.panels > [role="tabpanel"][hidden] {
+  pointer-events: none;
+}
 .panel-body {
   display: flex;
   flex-direction: column;
@@ -493,7 +501,9 @@ button.btn-sm {
   font-size: 0.82rem;
   color: var(--muted);
 }
-.field input, .field select { color: var(--text); }
+.field input, .field select { color: var(--text); min-width: 0; }
+.field-error { margin: 0; color: var(--bad); font-size: 0.78rem; }
+.field [aria-invalid="true"] { border-color: var(--bad); }
 
 .field-compact {
   display: inline-flex;
@@ -1073,9 +1083,6 @@ code { font-family: var(--mono); font-size: 0.9em; }
   font-weight: 600;
   pointer-events: none;
 }
-.drop-overlay[hidden] {
-  display: none;
-}
 
 .tag {
   display: inline-block;
@@ -1093,7 +1100,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 }
 
 @media (max-width: 640px) {
-  .form-grid { grid-template-columns: 1fr; }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
   .uart-send-row { grid-template-columns: 1fr max-content; }
   .progress-wrap { grid-template-columns: 1fr max-content; }
 }
@@ -1103,6 +1110,11 @@ button.primary {
   background: var(--accent-fill);
   border-color: var(--accent-fill);
   color: #fff;
+}
+/* The generic button:hover background is more specific, and hid the white text. */
+button.primary:hover:not(:disabled),
+button.seg-btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--accent-fill);
 }
 .seg-btn[aria-pressed="true"] {
   background: var(--accent-fill);

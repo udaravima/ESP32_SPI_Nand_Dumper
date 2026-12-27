@@ -8,7 +8,7 @@ import unittest
 
 import ecc_stripper
 import verify_dump
-from tools import check_planes, chipdb, gen_web_catalog, triage_dump
+from tools import check_planes, chipdb, gen_web_catalog, import_spinand, triage_dump
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CATALOG_PATH = os.path.join(REPO, "web", "chips_catalog.json")
@@ -28,6 +28,49 @@ class TestWebCatalogParity(unittest.TestCase):
         for entry in data["chips"]:
             flat = flats[entry["name"]]
             self.assertEqual(entry["blob_hex"], chipdb.pack_blob(flat).hex())
+            for field in ("listed_by", "confirmed", "raw_only"):
+                self.assertEqual(entry[field], flat[field])
+            self.assertEqual(entry["low_voltage"], chipdb.is_low_voltage(flat))
+
+    def test_held_back_chips_are_in_the_catalog_but_never_as_usable_chips(self):
+        with open(CATALOG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        held = {c["name"]: c for c in data["held_back"]}
+        self.assertEqual(sorted(held), sorted(c["name"] for c in chipdb.load_held_back()))
+        self.assertIn("start-up step", held["W25N01GV"]["reason"])
+        self.assertEqual(held["W25N01GV"]["id"][:2], [0xEF, 0xAA])
+        for entry in held.values():
+            self.assertNotIn("blob_hex", entry)
+        self.assertFalse(set(held) & {c["name"] for c in data["chips"]})
+
+    def test_held_back_chips_say_what_a_person_may_complete(self):
+        with open(CATALOG_PATH, encoding="utf-8") as fh:
+            held = {c["name"]: c for c in json.load(fh)["held_back"]}
+        # New firmware is needed for these: typing in a layout would not help.
+        self.assertFalse(held["W25N01GV"]["completable"])
+        reasons = {c["reason"] for c in held.values() if not c["completable"]}
+        self.assertEqual(reasons, {import_spinand.REASONS[k] for k in
+                                   ("STARTUP", "STACKED", "DIRECT_ID", "NO_RAW")})
+        # Only values every project agrees on are offered.
+        disagree = held["W25N01KV"]
+        self.assertTrue(disagree["completable"])
+        for field, value in disagree["agreed"].items():
+            self.assertEqual({c[field] for c in disagree["claims"].values()}, {value})
+        self.assertLess(len(disagree["agreed"]), 5)
+        # A cross-check contradicted these, so agreement between projects is not enough.
+        for chip in held.values():
+            if chip["reason"] == import_spinand.REASONS["VETO"]:
+                self.assertEqual(chip["agreed"], {})
+
+    def test_there_is_a_template_for_every_nand_vendor_rule(self):
+        with open(CATALOG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        used = {c["profile"] for c in data["chips"] if c["family"] == "spi-nand"}
+        self.assertLessEqual(used, set(data["nand_templates"]))
+        self.assertEqual(data["nand_templates"]["nand-raw"]["rule"], "Not sure (raw dumps only)")
+        self.assertEqual(data["nand_templates"]["nand-gd-uc"]["rule"],
+                         "status bits 4-6: 0 clean, 1-6 fixed, 7 lost")
+        self.assertEqual(data["blob_fields"]["page_size"], [6 + 28, 4])
 
 
 @unittest.skipUnless(shutil.which("node"), "node required for Python/JS parity tests")

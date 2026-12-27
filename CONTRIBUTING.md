@@ -61,6 +61,29 @@ Have a v3 `chips.yml` with your own chips? Convert it once:
 `python3 tools/chips_yml_to_db.py chips.yml --profile micron`, then fill in each
 new file's `datasheet`.
 
+## Adding a SPI NAND chip from the Studio
+
+The **Add chip** form checks the values while you type and builds the entry for you. Add a
+datasheet link, choose **Download my chips**, and copy the chip from `my-chips.yml` into
+its own file under `db/chips/`. Then continue with step 4 under [Steps](#steps).
+
+## Refreshing the imported SPI NAND chips
+
+`db/chips/spi-nand/imported-*.yml` and `db/review/spi-nand.yml` are generated: do not edit
+them. To correct a chip, write it in its own file under `db/chips/`; that one wins.
+`tools/import_spinand.py` reads local checkouts of Linux, ufprog, xfel, minipro and
+IMSProg; the top of the file lists them and the folder names it expects.
+
+```bash
+python3 tools/import_spinand.py SOURCES --dry-run -v   # what would change, and why
+python3 tools/import_spinand.py SOURCES
+python3 tools/chipdb.py && python3 tools/gen_profiles.py && python3 tools/gen_profiles.py --golden && python3 tools/gen_web_catalog.py
+```
+
+Did you dump one of these chips and get a good result? Copy its entry to its own file and
+add `confirmed: "dumped on real hardware, <how you checked>"`. That is the most useful
+thing you can send us.
+
 ## Adding a SPI NOR chip
 
 Most SPI NOR chips are already in `db/chips/spi-nor/`, imported from
@@ -101,6 +124,9 @@ python3 -m pytest -q     # host tools, chip DB, wire-format & JS parity checks
 node --test web/*.test.mjs # OpenFlash Studio protocol & analysis tests
 pio test -e native       # pure C logic, golden profile blobs, simulated chips
 ```
+
+`pytest` also runs the Studio browser tests (`tests/test_web_ui.py`) when Playwright
+and Google Chrome are installed, and skips them otherwise.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the same checks on every pull
 request, plus firmware builds for `esp32dev`, `esp32-s3-devkitc-1`, and

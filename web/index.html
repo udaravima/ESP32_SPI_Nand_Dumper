@@ -90,6 +90,7 @@
               <div class="actions mt-sm">
                 <button id="btn-ident-refresh" type="button" disabled>Re-identify chip</button>
                 <button id="btn-auto-match" type="button" disabled>Match in catalog</button>
+                <button id="btn-add-detected" type="button" hidden>Add this chip</button>
               </div>
             </div>
 
@@ -153,6 +154,7 @@
                   <input id="db-resident" type="checkbox">
                   <span>Resident only</span>
                 </label>
+                <button id="btn-add-chip" class="primary" type="button" disabled>Add chip</button>
               </div>
             </div>
 
@@ -167,11 +169,18 @@
                     <th scope="col">Page / Spare</th>
                     <th scope="col">VCC</th>
                     <th scope="col">Status</th>
+                    <th scope="col">Evidence</th>
                     <th scope="col">Action</th>
                   </tr>
                 </thead>
                 <tbody id="db-tbody"></tbody>
               </table>
+            </div>
+            <div class="actions mt-sm">
+              <button id="btn-chips-download" class="btn-sm" type="button" disabled>Download my chips</button>
+              <button id="btn-chips-load" class="btn-sm" type="button" disabled>Load chip file</button>
+              <input id="chips-file-input" type="file" accept=".yml,.yaml" hidden>
+              <p class="hint">Chips you add are kept in this browser only, at this address. Download them to keep a copy or move them.</p>
             </div>
           </div>
         </div>
@@ -224,6 +233,8 @@
                   <label class="check-inline"><input id="cfg-ecc" type="checkbox"><span>On-die ECC</span></label>
                   <label class="check-inline"><input id="cfg-verify" type="checkbox" checked><span>Double-read verify</span></label>
                 </div>
+                <p id="cfg-raw-only" class="hint span-2" hidden>ECC stays off for this chip: we don't know how it reports read errors, so it can only be dumped raw.</p>
+                <p id="cfg-dirty" class="hint span-2" role="status" hidden>Changed but not applied yet. Your next dump, range peek or heal will use these settings.</p>
                 <div class="actions span-2">
                   <button id="btn-apply-cfg" type="submit" disabled>Apply config</button>
                   <button id="btn-calibrate" type="button" disabled>Auto-calibrate clock ('K')</button>
@@ -672,10 +683,96 @@
     </div>
     <p id="chip-dlg-error" class="dlg-error" role="alert" hidden></p>
     <dl id="chip-dlg-dl" class="kv"></dl>
-    <div class="actions mt-md">
+    <div id="chip-dlg-volt" class="banner banner-warn mt-md" hidden>
+      <p><strong>This is a 1.8 V chip and the ESP32 drives 3.3 V, which can destroy it.</strong>
+      If it is wired straight to the ESP32, disconnect it now: reading its ID has already powered it.</p>
+      <label class="check-inline"><input id="chip-dlg-volt-ok" type="checkbox"><span>It is wired through a level shifter and has a 1.8 V supply</span></label>
+    </div>
+    <p id="chip-dlg-blocked" class="banner banner-warn mt-md" hidden></p>
+    <div id="chip-dlg-actions" class="actions mt-md">
       <button id="btn-dlg-use-offline" type="button" autofocus>Use profile offline</button>
       <button id="btn-dlg-stage-arm" class="primary" type="button" disabled>Stage &amp; arm on device ('P'/'A')</button>
+      <button id="btn-dlg-edit" type="button" hidden>Edit</button>
+      <button id="btn-dlg-delete" type="button" hidden>Delete</button>
     </div>
+    <div id="chip-dlg-held-actions" class="actions mt-md" hidden>
+      <button id="btn-dlg-complete" type="button">Complete this entry</button>
+      <p class="hint">Fill in what is missing from the datasheet and use it as your own chip.</p>
+    </div>
+  </dialog>
+
+  <!-- Add Chip Dialog (no closedby="any": a stray click must not throw away what was typed) -->
+  <dialog id="add-chip-dialog" aria-labelledby="add-chip-title">
+    <div class="dlg-head">
+      <h1 id="add-chip-title">Add chip</h1>
+      <form method="dialog"><button type="submit" value="close" aria-label="Close dialog">Close</button></form>
+    </div>
+    <p id="cf-error" class="dlg-error" role="alert" hidden></p>
+    <p id="cf-note" class="hint mb-sm" hidden></p>
+    <form id="add-chip-form" class="form-grid" novalidate>
+      <div class="field" data-field="name">
+        <label for="cf-name">Part name</label>
+        <input id="cf-name" type="text" maxlength="23" autocomplete="off" spellcheck="false" autofocus>
+      </div>
+      <div class="field" data-field="id">
+        <label for="cf-id">ID bytes in hex, two or three</label>
+        <input id="cf-id" class="mono" type="text" placeholder="C8 99" autocomplete="off" spellcheck="false">
+      </div>
+      <p class="hint span-2">Datasheets print the page size as "2048 + 64". Enter the two numbers separately.</p>
+      <div class="field" data-field="main_size">
+        <label for="cf-main_size">Data bytes per page</label>
+        <input id="cf-main_size" type="number" inputmode="numeric" min="1" placeholder="2048">
+      </div>
+      <div class="field" data-field="spare_size">
+        <label for="cf-spare_size">Spare (OOB) bytes per page</label>
+        <input id="cf-spare_size" type="number" inputmode="numeric" min="1" placeholder="64">
+      </div>
+      <div class="field" data-field="pages_per_block">
+        <label for="cf-pages_per_block">Pages per block</label>
+        <input id="cf-pages_per_block" type="number" inputmode="numeric" min="1" placeholder="64">
+      </div>
+      <div class="field" data-field="total_blocks">
+        <label for="cf-total_blocks">Blocks in the whole chip</label>
+        <input id="cf-total_blocks" type="number" inputmode="numeric" min="1" placeholder="1024">
+      </div>
+      <p class="hint span-2">Chips with more than one die (the datasheet says "stacked", "die select" or "2 LUNs") are not supported: the board can only read the first die.</p>
+      <div class="actions span-2">
+        <button id="btn-read-layout" type="button" hidden>Read layout from chip</button>
+        <p id="cf-size" class="hint" role="status"></p>
+      </div>
+      <div class="field" data-field="planes">
+        <label for="cf-planes">Planes</label>
+        <select id="cf-planes">
+          <option value="">Choose…</option>
+          <option value="1">1 (the datasheet mentions no planes)</option>
+          <option value="2">2</option>
+          <option value="4">4</option>
+        </select>
+      </div>
+      <div class="field" data-field="vcc_mv">
+        <label for="cf-vcc_mv">Supply voltage</label>
+        <select id="cf-vcc_mv">
+          <option value="">Choose…</option>
+          <option value="3300">3.3 V (2.7 to 3.6 V)</option>
+          <option value="1800">1.8 V (1.7 to 1.95 V)</option>
+          <option value="unknown">Not sure (can be saved, not armed)</option>
+        </select>
+      </div>
+      <div class="field span-2" data-field="profile">
+        <label for="cf-profile">How the chip reports read errors (ECC status)</label>
+        <select id="cf-profile"></select>
+      </div>
+      <div class="field span-2" data-field="datasheet">
+        <label for="cf-datasheet">Datasheet link (optional)</label>
+        <input id="cf-datasheet" type="url" placeholder="https://" autocomplete="off">
+      </div>
+      <ul id="cf-warnings" class="banner banner-warn span-2" role="status" hidden></ul>
+      <div class="actions span-2">
+        <button id="btn-chip-save" type="submit">Save</button>
+        <button id="btn-chip-save-arm" class="primary" type="button" disabled>Save &amp; arm on device</button>
+        <p class="hint">Arming needs a connected board and a known voltage.</p>
+      </div>
+    </form>
   </dialog>
 
   <!-- Carve Slice Dialog -->
@@ -697,6 +794,9 @@
       <div class="field span-2">
         <label for="carve-name">Output filename</label>
         <input id="carve-name" type="text" value="carved_slice.bin" required>
+      </div>
+      <div id="carve-skip-row" class="span-2" hidden>
+        <label class="check-inline"><input id="carve-skip-oob" type="checkbox"><span>Firmware only: leave out the spare/OOB bytes between pages</span></label>
       </div>
       <div class="actions span-2">
         <button id="btn-carve-dl" class="primary" type="submit">Download slice</button>

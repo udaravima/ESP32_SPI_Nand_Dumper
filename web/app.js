@@ -1,21 +1,26 @@
 import {
   DEFAULT_BBM,
+  FLAG_PAGECRC,
   REREAD_MAX,
   fromHex,
   toHex,
 } from "./protocol.js";
 import {
+  carveMain,
   carveSlice,
   computeTriage,
   extractStrings,
   findPattern,
   generateDemoDump,
   inspectPartitions,
+  mainBytesAfter,
   markerPages,
   parseSearchBytes,
   repairDumps,
   stripEccOob,
 } from "./analysis.js";
+import { createChipForm } from "./chip_form.js";
+import { catalogEntry, checkChip, parseYaml, toYaml } from "./custom_chip.js";
 import { createHexView, formatOffset } from "./hexview.js";
 import { renderPinoutDiagram } from "./pinout.js";
 import { SerialClient } from "./serial_client.js";
@@ -46,15 +51,24 @@ function appendDeviceLog({ ts, level, text }) {
 }
 
 const state = {
-  catalog: [],
+  official: [], // the chips that come with the Studio
+  myChips: [], // the ones added in this browser, as in custom_chip.js
+  catalog: [], // both, as catalog entries
+  heldBack: [],
+  nandTemplates: {},
+  blobFields: {},
   info: null,
   cfg: null,
   telemetry: {},
   railHistory: [], // [{ vtgtMv, vbatMv }]
   pinDiag: null,
-  activeProfile: null,
+  deviceProfile: null, // catalog entry of the chip the connected board reports
+  armed: null, // { name, blob_hex } last armed, only when the browser would not store it
+  activeProfile: null, // catalog entry used to read the loaded dump (its own chip, or picked offline)
   explicitProfileOverride: false,
-  dump: null, // { name, data, geom, startPage, crcVerified, badPages, badPageSet, healedPages, healedPageSet, meta, sha256 }
+  // { name, data, geom, startPage, startPageKnown, captured, crcVerified, badPages, badPageSet,
+  //   healedPages, healedPageSet, meta, repair, sha256 } - badPages count from the start of the file
+  dump: null,
   dumpLoadToken: 0,
   stringsDirty: true,
   triage: null,
@@ -80,6 +94,8 @@ const enc = new TextEncoder();
 function resetHardwareState() {
   state.info = null;
   state.cfg = null;
+  state.deviceProfile = null;
+  updateCfgDirty();
   state.telemetry = {};
   state.pinDiag = null;
   state.hwBusy = false;
@@ -156,18 +172,23 @@ function downloadBlob(filename, content, mime = "application/octet-stream") {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
+const NO_GEOM = { pageSize: 0, spareSize: 0, pagesPerBlock: 0, totalBlocks: 0, bbm: DEFAULT_BBM, oobFree: [], oobEcc: [] };
+
+function profileGeom(p) {
+  return {
+    pageSize: p.page_size,
+    spareSize: p.spare_size,
+    pagesPerBlock: p.pages_per_block,
+    totalBlocks: p.total_blocks,
+    bbm: p.bbm || DEFAULT_BBM,
+    oobFree: p.oob_free || [],
+    oobEcc: p.oob_ecc || [],
+  };
+}
+
+// Geometry used to read the loaded dump.
 function activeGeom() {
-  if (state.explicitProfileOverride && state.activeProfile) {
-    return {
-      pageSize: state.activeProfile.page_size,
-      spareSize: state.activeProfile.spare_size,
-      pagesPerBlock: state.activeProfile.pages_per_block,
-      totalBlocks: state.activeProfile.total_blocks,
-      bbm: state.activeProfile.bbm || DEFAULT_BBM,
-      oobFree: state.activeProfile.oob_free || [],
-      oobEcc: state.activeProfile.oob_ecc || [],
-    };
-  }
+  if (state.explicitProfileOverride && state.activeProfile) return profileGeom(state.activeProfile);
   if (state.dump && state.dump.geom && state.dump.geom.pageSize) {
     return {
       pageSize: state.dump.geom.pageSize,
@@ -179,18 +200,17 @@ function activeGeom() {
       oobEcc: (state.activeProfile && state.activeProfile.oob_ecc) || [],
     };
   }
-  if (state.activeProfile) {
-    return {
-      pageSize: state.activeProfile.page_size,
-      spareSize: state.activeProfile.spare_size,
-      pagesPerBlock: state.activeProfile.pages_per_block,
-      totalBlocks: state.activeProfile.total_blocks,
-      bbm: state.activeProfile.bbm || DEFAULT_BBM,
-      oobFree: state.activeProfile.oob_free || [],
-      oobEcc: state.activeProfile.oob_ecc || [],
-    };
-  }
-  return { pageSize: 0, spareSize: 0, pagesPerBlock: 0, totalBlocks: 0, bbm: DEFAULT_BBM, oobFree: [], oobEcc: [] };
+  return state.activeProfile ? profileGeom(state.activeProfile) : NO_GEOM;
+}
+
+// Geometry of the chip on the connected board.
+function deviceGeom() {
+  if (state.deviceProfile) return profileGeom(state.deviceProfile);
+  // Not in the catalog: a capture tells us its geometry, but only if it came from this chip.
+  const { family, id, norId } = state.info;
+  const boardId = (family === "spi-nor" && norId) || id;
+  const dumpId = state.dump && state.dump.captured && metaChipId(state.dump.meta);
+  return dumpId && dumpId[0] === boardId[0] && dumpId[1] === boardId[1] ? activeGeom() : NO_GEOM;
 }
 
 function makeEl(tag, className = null, text = null) {
@@ -551,7 +571,8 @@ function updateConnectionUi() {
   $("btn-dump").disabled = binDis;
   $("btn-range").disabled = binDis;
   $("btn-heal").disabled = binDis || !hasBad;
-  $("btn-dlg-stage-arm").disabled = binDis || !state.dlgChip;
+  $("btn-dlg-stage-arm").disabled = binDis || !dialogChipIsReady();
+  if (chipForm) chipForm.setBoardReady(!binDis);
   $("btn-uart-enter").disabled = menuDis;
   $("btn-uart-exit").disabled = !connected || !uart;
   $("uart-input").disabled = !uart;
@@ -699,13 +720,15 @@ function renderPinDiagResults(diag) {
 
 function updateChipSummaryUi() {
   const info = state.info;
-  const prof = state.activeProfile;
-  const g = activeGeom();
+  // Connected: show what the board reports. Offline: show the profile picked for the dump.
+  const prof = info ? state.deviceProfile : state.activeProfile;
+  const g = info ? deviceGeom() : activeGeom();
 
-  $("chip-name").textContent = (prof && prof.name) || (info && info.name) || "—";
-  $("chip-family").textContent = (prof && prof.family) || (info && info.family) || "—";
+  $("chip-name").textContent = (info ? info.name : prof && prof.name) || "—";
+  $("chip-family").textContent = (info ? info.family : prof && prof.family) || "—";
   if (info) {
-    $("chip-state").textContent = prof ? `${info.state} (catalog: ${prof.name})` : info.state;
+    $("chip-state").textContent = boardHasOldCopy() ? `${info.state} (changed since: arm it again)`
+      : prof ? `${info.state} (catalog: ${prof.name})` : info.state;
     $("chip-id").textContent = `${fmtId(info.id)}${info.norId ? ` / ${fmtId(info.norId)}` : ""}`;
     $("chip-ver").textContent = `Session v${info.sessionVer} / schema v${info.schemaVer}`;
   } else if (prof) {
@@ -732,6 +755,7 @@ function updateChipSummaryUi() {
   }
 
   $("btn-auto-match").disabled = !info || !state.catalog.length;
+  $("btn-add-detected").hidden = !detectedChipCanBeAdded();
   updateHexGeomBar();
   renderOobLayoutMap();
   renderBusDiagnostics();
@@ -765,10 +789,21 @@ async function loadCatalog() {
     const resp = await fetch("./chips_catalog.json");
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const json = await resp.json();
-    state.catalog = json.chips || [];
-    $("chipdb-count").textContent = `${state.catalog.length} validated chips (schema v${json.schema_ver}, ${json.profile_size}-byte flat profile)`;
-    renderCatalogTable();
-    updateChipSummaryUi();
+    state.official = json.chips || [];
+    state.heldBack = json.held_back || [];
+    state.nandTemplates = json.nand_templates || {};
+    state.blobFields = json.blob_fields || {};
+    chipForm = createChipForm({
+      templates: state.nandTemplates,
+      nameProblem: ownNameProblem,
+      findHeldBack: heldBackById,
+      readLayout: readLayoutFromChip,
+      save: saveOwnChip,
+    });
+    loadMyChips();
+    $("btn-add-chip").disabled = false;
+    $("btn-chips-load").disabled = false;
+    updateConnectionUi();
   } catch (err) {
     $("chipdb-count").textContent = `Catalog unavailable (${err.message}).`;
   }
@@ -779,7 +814,7 @@ function matchesChipSearch(chip, rawQuery) {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
   if (chip.name.toLowerCase().includes(q)) return true;
-  if (chip.profile.toLowerCase().includes(q)) return true;
+  if (chip.profile && chip.profile.toLowerCase().includes(q)) return true;
   if (chip.aliases && chip.aliases.some((a) => a.toLowerCase().includes(q))) return true;
   if (chip.id) {
     const hexSpaced = chip.id.map((b) => b.toString(16).padStart(2, "0")).join(" ");
@@ -788,6 +823,46 @@ function matchesChipSearch(chip, rawQuery) {
     if (hexSpaced.includes(q.replace(/0x/g, "")) || hexTight.includes(qClean)) return true;
   }
   return false;
+}
+
+const fmtVcc = (mv) => (mv === null ? "not known" : `${(mv / 1000).toFixed(1)} V`);
+
+// How well a chip is known, from strongest to weakest.
+function evidenceText(chip) {
+  if (chip.mine) return "My chip";
+  if (chip.confirmed) return "Confirmed by a dump";
+  const n = chip.listed_by.length;
+  return n ? `Listed by ${n} project${n === 1 ? "" : "s"}` : "From its datasheet";
+}
+
+function evidenceDetail(chip) {
+  if (chip.mine) return `Added by you in this browser${chip.datasheet ? ` from ${chip.datasheet}` : ""}`;
+  if (chip.confirmed) return `${evidenceText(chip)}: ${chip.confirmed}`;
+  const from = chip.listed_by.length ? `: ${chip.listed_by.join(", ")}` : "";
+  return `${evidenceText(chip)}${from}; not confirmed by a real dump`;
+}
+
+function inspectCell(open) {
+  const td = document.createElement("td");
+  const btn = makeEl("button", "btn-sm", "Inspect");
+  btn.type = "button";
+  btn.addEventListener("click", open);
+  td.appendChild(btn);
+  return td;
+}
+
+function heldBackRow(chip) {
+  const tr = document.createElement("tr");
+  tr.appendChild(makeEl("td", "mono", chip.name));
+  tr.appendChild(makeEl("td", null, "spi-nand"));
+  tr.appendChild(makeEl("td", "mono", fmtId(chip.id)));
+  for (let i = 0; i < 3; i++) tr.appendChild(makeEl("td", "mono", "—"));
+  const status = document.createElement("td");
+  status.appendChild(makeEl("span", "tag tag-warn", "Held back"));
+  tr.appendChild(status);
+  tr.appendChild(makeEl("td", null, chip.reason));
+  tr.appendChild(inspectCell(() => openHeldBackDialog(chip)));
+  return tr;
 }
 
 function renderCatalogTable() {
@@ -801,13 +876,18 @@ function renderCatalogTable() {
     if (fam && c.family !== fam) return false;
     if (resOnly && !c.resident) return false;
     return matchesChipSearch(c, query);
-  });
+  }).sort((a, b) => Boolean(b.mine) - Boolean(a.mine)); // your own chips first
 
-  $("chipdb-count").textContent = matches.length === state.catalog.length
+  const held = resOnly || (fam && fam !== "spi-nand")
+    ? [] : state.heldBack.filter((c) => matchesChipSearch(c, query));
+
+  $("chipdb-count").textContent = (matches.length === state.catalog.length
     ? `${state.catalog.length} chips in catalog`
-    : `${matches.length} of ${state.catalog.length} chips match`;
+    : `${matches.length} of ${state.catalog.length} chips match`)
+    + (held.length ? `, plus ${held.length} held back (known, but not usable yet)` : "");
 
   const shown = matches.slice(0, 200);
+  const shownHeld = held.slice(0, 200 - shown.length);
   const frag = document.createDocumentFragment();
   for (const chip of shown) {
     const tr = document.createElement("tr");
@@ -816,30 +896,30 @@ function renderCatalogTable() {
     tr.appendChild(makeEl("td", "mono", chip.id ? fmtId(chip.id.slice(0, chip.id_flags & 1 ? 3 : 2)) : "—"));
     tr.appendChild(makeEl("td", "mono", fmtBytes(chip.size_bytes)));
     tr.appendChild(makeEl("td", "mono", `${chip.page_size} / ${chip.spare_size}`));
-    tr.appendChild(makeEl("td", "mono", `${(chip.vcc_mv / 1000).toFixed(1)} V`));
+    tr.appendChild(makeEl("td", "mono", fmtVcc(chip.vcc_mv)));
 
     const stTd = document.createElement("td");
-    stTd.appendChild(makeEl("span", chip.resident ? "tag tag-ok" : "tag", chip.resident ? "Resident" : "Pushable"));
+    if (chip.blocked) stTd.appendChild(makeEl("span", "tag tag-warn", "Not armable"));
+    else stTd.appendChild(makeEl("span", chip.resident ? "tag tag-ok" : "tag", chip.resident ? "Resident" : "Pushable"));
     tr.appendChild(stTd);
-
-    const actTd = document.createElement("td");
-    const btn = makeEl("button", "btn-sm", "Inspect");
-    btn.type = "button";
-    btn.addEventListener("click", () => openChipDialog(chip));
-    actTd.appendChild(btn);
-    tr.appendChild(actTd);
+    tr.appendChild(makeEl("td", null, evidenceText(chip)));
+    tr.appendChild(inspectCell(() => openChipDialog(chip)));
     frag.appendChild(tr);
   }
-  if (matches.length > shown.length) {
+  shownHeld.forEach((chip) => frag.appendChild(heldBackRow(chip)));
+
+  const total = matches.length + held.length;
+  const totalShown = shown.length + shownHeld.length;
+  if (total > totalShown) {
     const tr = document.createElement("tr");
-    const td = makeEl("td", "muted", `Showing first ${shown.length} of ${matches.length} matches. Narrow your search to see more.`);
-    td.colSpan = 8;
+    const td = makeEl("td", "muted", `Showing first ${totalShown} of ${total} matches. Narrow your search to see more.`);
+    td.colSpan = 9;
     tr.appendChild(td);
     frag.appendChild(tr);
-  } else if (matches.length === 0) {
+  } else if (total === 0) {
     const tr = document.createElement("tr");
     const td = makeEl("td", "muted", "No matching chips in catalog.");
-    td.colSpan = 8;
+    td.colSpan = 9;
     tr.appendChild(td);
     frag.appendChild(tr);
   }
@@ -850,33 +930,69 @@ $("db-search").addEventListener("input", renderCatalogTable);
 $("db-family").addEventListener("change", renderCatalogTable);
 $("db-resident").addEventListener("change", renderCatalogTable);
 
-function openChipDialog(chip) {
+// A low-voltage part also needs the person to confirm how it is wired.
+function dialogChipIsReady() {
+  const chip = state.dlgChip;
+  return Boolean(chip) && !chip.blocked && (!chip.low_voltage || $("chip-dlg-volt-ok").checked);
+}
+
+$("chip-dlg-volt-ok").addEventListener("change", updateConnectionUi);
+
+// `chip` is null for a held-back part, which has nothing to apply or arm.
+function showChipDialog(title, rows, chip, held = null) {
   state.dlgChip = chip;
+  state.dlgHeld = held;
   setDialogError("chip-dlg-error", "");
-  $("chip-dlg-title").textContent = chip.name;
+  $("chip-dlg-title").textContent = title;
   const dl = $("chip-dlg-dl");
   dl.textContent = "";
-  const rows = [
+  for (const [k, v] of rows) {
+    dl.appendChild(makeEl("dt", null, k));
+    dl.appendChild(makeEl("dd", "mono", v));
+  }
+  $("chip-dlg-actions").hidden = !chip;
+  $("chip-dlg-volt").hidden = !(chip && chip.low_voltage);
+  $("chip-dlg-volt-ok").checked = false;
+  $("chip-dlg-blocked").textContent = (chip && chip.blocked) || "";
+  $("chip-dlg-blocked").hidden = !(chip && chip.blocked);
+  $("btn-dlg-edit").hidden = !(chip && chip.mine);
+  $("btn-dlg-delete").hidden = !(chip && chip.mine);
+  $("btn-dlg-delete").textContent = "Delete";
+  $("chip-dlg-held-actions").hidden = !(held && held.completable);
+  updateConnectionUi();
+  chipDialog.showModal();
+}
+
+function openHeldBackDialog(chip) {
+  showChipDialog(chip.name, [
+    ["Status", "Held back: it cannot be sent to the board"],
+    ["Why", chip.reason],
+    ["JEDEC ID", fmtId(chip.id)],
+    ["Aliases", chip.aliases.length ? chip.aliases.join(", ") : "—"],
+    ...Object.entries(chip.claims).map(([project, g]) => [
+      `${project} says`,
+      `page ${g.page_size} B, spare ${g.spare_size} B, ${g.pages_per_block} pg/blk, ${g.total_blocks} blocks, ${g.planes} plane(s)`,
+    ]),
+  ], null, chip);
+}
+
+function openChipDialog(chip) {
+  showChipDialog(chip.name, [
     ["Family", chip.family],
     ["Vendor profile", chip.profile],
-    ["Status", chip.resident ? "Resident in firmware" : "Host-pushable PRF blob"],
+    ["Status", chip.blocked ? "Saved, but cannot be armed yet" : chip.resident ? "Resident in firmware" : "Host-pushable PRF blob"],
+    ["Evidence", evidenceDetail(chip)],
     ["JEDEC ID", chip.id ? fmtId(chip.id) : "None (serial EEPROM)"],
     ["Aliases", chip.aliases && chip.aliases.length ? chip.aliases.join(", ") : "—"],
     ["Capacity", `${fmtBytes(chip.size_bytes)} (${chip.size_bytes.toLocaleString()} B)`],
     ["Geometry", `page ${chip.page_size} B, spare ${chip.spare_size} B, ${chip.pages_per_block} pg/blk, ${chip.total_blocks} blocks`],
     ["Planes / Read mode", `${chip.planes} plane(s) / ${chip.read_mode}`],
-    ["ECC scheme", chip.ecc_scheme],
-    ["Supply (VCC)", `${chip.vcc_mv} mV`],
+    ["ECC scheme", chip.raw_only ? "unknown, so raw dumps only (ECC off)" : chip.ecc_scheme],
+    ["Supply (VCC)", chip.vcc_mv === null ? "not known" : `${chip.vcc_mv} mV`],
     ["BBM rule", chip.spare_size > 0 ? `spare+${chip.bbm.offset}, ${chip.bbm.length} B, good 0x${chip.bbm.good.toString(16).toUpperCase()}, pages: ${chip.bbm.pages.join(", ")}` : "n/a"],
     ["OOB free regions", chip.oob_free && chip.oob_free.length ? chip.oob_free.map(([o, l]) => `${o}+${l}`).join(", ") : "—"],
     ["OOB ECC regions", chip.oob_ecc && chip.oob_ecc.length ? chip.oob_ecc.map(([o, l]) => `${o}+${l}`).join(", ") : "—"],
-  ];
-  for (const [k, v] of rows) {
-    dl.appendChild(makeEl("dt", null, k));
-    dl.appendChild(makeEl("dd", "mono", v));
-  }
-  $("btn-dlg-stage-arm").disabled = !serial.capabilities.binarySession || serial.inUartBridge || state.hwBusy;
-  chipDialog.showModal();
+  ], chip);
 }
 
 $("btn-dlg-use-offline").addEventListener("click", async () => {
@@ -904,49 +1020,93 @@ $("btn-dlg-use-offline").addEventListener("click", async () => {
   }
 });
 
+function rememberArmed({ name, blob_hex }) {
+  try {
+    localStorage.setItem(ARMED_KEY, JSON.stringify({ name, blob_hex }));
+    state.armed = null;
+  } catch {
+    state.armed = { name, blob_hex }; // lost on reload, and then the page asks to arm it again
+  }
+}
+
+function lastArmed() {
+  if (state.armed) return state.armed;
+  try {
+    return JSON.parse(localStorage.getItem(ARMED_KEY));
+  } catch {
+    return null;
+  }
+}
+
+// The board keeps its own copy of an armed chip and reports only the name, so an
+// edit made since then (here or in another tab) does not reach it.
+function boardHasOldCopy() {
+  const { info, deviceProfile: chip } = state;
+  if (!info || info.state !== "pushed") return false;
+  const armed = lastArmed();
+  if (armed && armed.name === info.name) return !chip || chip.blob_hex !== armed.blob_hex;
+  return Boolean(chip && chip.mine); // armed from somewhere else: the sizes may differ
+}
+
+async function armChip(chip) {
+  await withHwBusy(async () => {
+    setStatus(`Staging & arming ${chip.name} ('P' → 'A')...`);
+    let echo;
+    try {
+      echo = await serial.stageAndArmProfile(fromHex(chip.blob_hex));
+    } catch (err) {
+      if (!/E_ID_MISMATCH/.test(err.message)) throw err;
+      const { id, norId } = state.info;
+      const read = fmtId((chip.family === "spi-nor" && norId) || id);
+      throw new Error(`the board read ID ${read}, which is not the ID of ${chip.name}`);
+    }
+    rememberArmed(chip);
+    adoptDevice(await serial.identify());
+    updateChipSummaryUi();
+    setStatus(`Armed ${echo.name} (${echo.pageSize} B page, ${echo.totalBlocks} blocks).`);
+  });
+}
+
 $("btn-dlg-stage-arm").addEventListener("click", async () => {
   const chip = state.dlgChip;
   if (!chip || !serial.capabilities.binarySession) return;
   setDialogError("chip-dlg-error", "");
   try {
-    await withHwBusy(async () => {
-      setStatus(`Staging & arming ${chip.name} ('P' → 'A')...`);
-      const blob = fromHex(chip.blob_hex);
-      const echo = await serial.stageAndArmProfile(blob);
-      state.activeProfile = chip;
-      state.explicitProfileOverride = false;
-      const { info, cfg } = await serial.identify();
-      state.info = info;
-      if (cfg) applyCfgToForm(cfg);
-      updateChipSummaryUi();
-      chipDialog.close();
-      setStatus(`Armed ${echo.name} (${echo.pageSize} B page, ${echo.totalBlocks} blocks).`);
-    });
+    await armChip(chip);
+    chipDialog.close();
   } catch (err) {
     setDialogError("chip-dlg-error", `Stage/arm failed: ${err.message}`);
     setStatus(`Stage/arm failed: ${err.message}`);
   }
 });
 
-$("btn-auto-match").addEventListener("click", () => {
-  if (!state.info || !state.catalog.length) return;
-  const info = state.info;
+const heldBackById = (id) => state.heldBack.find((c) => c.id.every((byte, i) => byte === id[i]));
+
+function findHeldBack(info) {
+  if (info.state !== "unknown" && info.family !== "spi-nand") return undefined;
+  return heldBackById(info.id);
+}
+
+function catalogMatches(info) {
   const matchChip = (c, fam, id) => {
     if (!c.id || c.family !== fam) return false;
     if (c.id[0] !== id[0] || c.id[1] !== id[1]) return false;
     if ((c.id_flags & 1) && c.id[2] !== id[2]) return false;
     return true;
   };
-  let matches = [];
   if (info.state === "unknown") {
     const nandMatches = state.catalog.filter((c) => matchChip(c, "spi-nand", info.id));
     const norMatches = info.norId ? state.catalog.filter((c) => matchChip(c, "spi-nor", info.norId)) : [];
-    matches = [...nandMatches, ...norMatches];
-  } else {
-    const id = info.family === "spi-nor" ? (info.norId || info.id) : info.id;
-    matches = state.catalog.filter((c) => matchChip(c, info.family, id));
+    return [...nandMatches, ...norMatches];
   }
+  const id = info.family === "spi-nor" ? (info.norId || info.id) : info.id;
+  return state.catalog.filter((c) => matchChip(c, info.family, id));
+}
 
+$("btn-auto-match").addEventListener("click", () => {
+  if (!state.info || !state.catalog.length) return;
+  const info = state.info;
+  const matches = catalogMatches(info);
   if (matches.length === 1) {
     openChipDialog(matches[0]);
   } else if (matches.length > 1) {
@@ -956,8 +1116,210 @@ $("btn-auto-match").addEventListener("click", () => {
     $("db-search").value = idStr;
     renderCatalogTable();
     setStatus(`${matches.length} catalog chips share ID ${idStr.toUpperCase()} — pick your exact part below.`);
+  } else if (findHeldBack(info)) {
+    const held = findHeldBack(info);
+    $("db-family").value = "";
+    $("db-resident").checked = false;
+    $("db-search").value = held.name;
+    renderCatalogTable();
+    setStatus(`This looks like ${held.name}, which is held back: ${held.reason}.`);
   } else {
-    setStatus(`No exact catalog match for NAND ${fmtId(info.id)} / NOR ${fmtId(info.norId)}.`);
+    const next = detectedChipCanBeAdded() ? ' Press "Add this chip" to enter it from its datasheet.' : "";
+    setStatus(`No exact catalog match for NAND ${fmtId(info.id)} / NOR ${fmtId(info.norId)}.${next}`);
+  }
+});
+
+// ---- My chips: added in this browser ----
+const MY_CHIPS_KEY = "my-chips";
+const ARMED_KEY = "armed-chip";
+let chipForm = null; // created once the catalog is loaded
+
+function readStoredChips() {
+  try {
+    const list = JSON.parse(localStorage.getItem(MY_CHIPS_KEY) || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return []; // storage blocked, or not ours
+  }
+}
+
+const sameName = (a, b) => a.toUpperCase() === b.toUpperCase();
+
+function isUsableChip(chip) {
+  try {
+    return !checkChip(chip, state.nandTemplates).length;
+  } catch {
+    return false; // not even shaped like a chip
+  }
+}
+
+function setMyChips(chips) {
+  state.myChips = chips;
+  const clash = "The catalog now has its own chip with this name. Edit yours and give it another name.";
+  state.catalog = [...state.official, ...chips.map((chip) => catalogEntry(
+    chip, state.nandTemplates, state.blobFields,
+    state.official.some((c) => sameName(c.name, chip.name)) ? clash : "",
+  ))];
+  $("btn-chips-download").disabled = !chips.length;
+  if (state.info) adoptDevice({ info: state.info });
+  renderCatalogTable();
+  updateChipSummaryUi();
+}
+
+function loadMyChips() {
+  const stored = readStoredChips();
+  const usable = stored.filter(isUsableChip);
+  setMyChips(usable);
+  if (usable.length < stored.length) {
+    setStatus(`${stored.length - usable.length} of your saved chips could not be read and are not shown.`);
+  }
+}
+
+// Returns a warning when the browser would not keep the chips, or "".
+function storeMyChips(chips) {
+  const unreadable = readStoredChips().filter((chip) => !isUsableChip(chip)); // not ours to delete
+  let warning = "";
+  try {
+    localStorage.setItem(MY_CHIPS_KEY, JSON.stringify([...unreadable, ...chips]));
+  } catch {
+    warning = " This browser would not store it, so it is gone when you close this page. Download your chips to keep them.";
+  }
+  setMyChips(chips);
+  return warning;
+}
+
+// Another tab changed the list: follow it, so neither tab overwrites the other.
+window.addEventListener("storage", (e) => {
+  if (e.key === MY_CHIPS_KEY || e.key === null) loadMyChips();
+});
+
+function ownNameProblem(name, editing = "") {
+  const official = state.official.find((c) => [c.name, ...c.aliases].some((n) => sameName(n, name)));
+  if (official) return `The catalog already has this name (${official.name}). Choose another one.`;
+  const mine = state.myChips.some((c) => sameName(c.name, name) && !sameName(c.name, editing));
+  return mine ? "You already have a chip with this name." : "";
+}
+
+async function saveOwnChip(chip, { editing, arm }) {
+  const at = editing ? state.myChips.findIndex((c) => sameName(c.name, editing)) : -1;
+  const warning = storeMyChips(at < 0 ? [...state.myChips, chip] : state.myChips.with(at, chip));
+  const old = boardHasOldCopy() ? " The board still has the old version: arm it again before you read." : "";
+  setStatus(`Saved ${chip.name} as your own chip.${old}${warning}`);
+  if (!arm) return "";
+  const entry = state.catalog.find((c) => c.mine && c.name === chip.name);
+  if (entry.low_voltage) {
+    openChipDialog(entry); // asks how it is wired before it can be armed
+    return "";
+  }
+  try {
+    await armChip(entry);
+    return "";
+  } catch (err) {
+    setStatus(`Saved ${chip.name}, but it is not armed: ${err.message}`);
+    return `Saved, but not armed: ${err.message}.`;
+  }
+}
+
+// An unknown SPI NAND chip that really answered. A plausible NOR ID means the NAND
+// view of the same bytes is noise (same rule as dump.py).
+function detectedChipCanBeAdded() {
+  const { info } = state;
+  if (!chipForm || !info || info.state !== "unknown") return false;
+  const flat = info.id.every((b) => b === 0xff) || info.id.every((b) => b === 0);
+  const nor = info.norId && info.norId[0] !== 0 && info.norId[0] !== 0xff;
+  const held = heldBackById(info.id);
+  return !flat && !nor && !catalogMatches(info).length && (!held || held.completable);
+}
+
+function heldBackStart(held) {
+  const filled = Object.keys(held.agreed).length
+    ? "Only the values that every project agrees on are filled in."
+    : "The sizes are left empty, because the sources contradict each other.";
+  return {
+    chip: { name: held.name, id: held.id, ...held.agreed },
+    note: `We held this chip back: ${held.reason}. ${filled} Check everything against the datasheet.`,
+  };
+}
+
+async function readLayoutFromChip() {
+  return withHwBusy(async () => {
+    const { geom } = await serial.streamPages({ mode: "range", startPage: 0, count: 1 });
+    return {
+      main_size: geom.pageSize - geom.spareSize,
+      spare_size: geom.spareSize,
+      pages_per_block: geom.pagesPerBlock,
+      total_blocks: geom.totalBlocks,
+    };
+  });
+}
+
+$("btn-add-chip").addEventListener("click", () => chipForm.open());
+
+$("btn-add-detected").addEventListener("click", () => {
+  const { info } = state;
+  const held = heldBackById(info.id);
+  // The firmware calls a chip MANUAL when it knows nothing about it. Any other name
+  // comes from the chip's own ONFI page, and then the board has its layout too.
+  const describesItself = info.name !== "MANUAL";
+  const read = info.id.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+  const start = held ? heldBackStart(held) : {
+    chip: { id: info.id.slice(0, 2), name: describesItself ? info.name : "" },
+    note: `The board read ${read}. Add the third byte only if the datasheet lists it as part of the ID.`,
+  };
+  chipForm.open({ ...start, canReadLayout: describesItself });
+});
+
+$("btn-dlg-complete").addEventListener("click", () => {
+  chipDialog.close();
+  chipForm.open(heldBackStart(state.dlgHeld));
+});
+
+$("btn-dlg-edit").addEventListener("click", () => {
+  const chip = state.myChips.find((c) => c.name === state.dlgChip.name);
+  chipDialog.close();
+  if (chip) chipForm.open({ chip, edit: true });
+});
+
+$("btn-dlg-delete").addEventListener("click", (e) => {
+  if (e.target.textContent === "Delete") {
+    e.target.textContent = "Click again to delete";
+    return;
+  }
+  const { name } = state.dlgChip;
+  chipDialog.close();
+  const warning = storeMyChips(state.myChips.filter((c) => c.name !== name));
+  setStatus(`Deleted ${name}.${warning && " This browser would not store the change."}`);
+});
+
+$("btn-chips-download").addEventListener("click", () => {
+  downloadBlob("my-chips.yml", toYaml(state.myChips), "text/yaml");
+  const incomplete = state.myChips.filter((c) => !c.datasheet || c.vcc_mv === null).map((c) => c.name);
+  setStatus(incomplete.length
+    ? `Downloaded my-chips.yml. The Studio can load it, but dump.py needs a datasheet link and a voltage first for: ${incomplete.join(", ")}.`
+    : "Downloaded my-chips.yml.");
+});
+
+$("btn-chips-load").addEventListener("click", () => $("chips-file-input").click());
+$("chips-file-input").addEventListener("change", async (e) => {
+  const [file] = e.target.files;
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const added = [];
+    const skipped = [];
+    for (const chip of parseYaml(await file.text())) {
+      const have = state.myChips.find((c) => sameName(c.name, chip.name));
+      if (have && JSON.stringify(have) === JSON.stringify(chip)) continue; // nothing new
+      const [problem] = checkChip(chip, state.nandTemplates);
+      const why = problem ? problem.message : ownNameProblem(chip.name);
+      if (why) skipped.push(`${chip.name} (${why})`);
+      else added.push(chip);
+    }
+    const warning = added.length ? storeMyChips([...state.myChips, ...added]) : "";
+    setStatus(`Loaded ${added.length} chip${added.length === 1 ? "" : "s"} from ${file.name}.`
+      + `${skipped.length ? ` Skipped: ${skipped.join("; ")}` : ""}${warning}`);
+  } catch (err) {
+    setStatus(`Nothing loaded from ${file.name}: ${err.message}`);
   }
 });
 
@@ -979,6 +1341,25 @@ async function setActiveDump(dumpObj, { keepBookmarks = false } = {}) {
   $("active-file-badge").textContent = `${dumpObj.name} (${fmtBytes(dumpObj.data.length)})`;
   updateConnectionUi();
   await refreshAllViewsForDump();
+}
+
+function isIncomplete(dump) {
+  return Boolean(dump.meta && dump.meta.truncated);
+}
+
+function badPagesText(dump) {
+  const n = dump.badPages.length;
+  if (n) {
+    const list = `(${dump.badPages.slice(0, 12).join(", ")}${n > 12 ? "…" : ""})`;
+    return `${n} ${dump.repair ? "unresolved after repair " : ""}${list}${isIncomplete(dump) ? " (incomplete dump)" : ""}`;
+  }
+  if (dump.crcVerified && isIncomplete(dump)) return "0 in the pages received (incomplete dump)";
+  if (dump.crcVerified) return "0 (all pages CRC OK)";
+  if (!dump.repair) return "0 (offline / no sidecar)";
+  // Without a page size the unresolved bytes can't be tied to pages, so count bytes.
+  return dump.repair.unresolvable && !(dump.geom && dump.geom.pageSize)
+    ? `${dump.repair.unresolvable.toLocaleString()} unresolved byte(s) after repair`
+    : "0 unresolved (merged by vote, not CRC-verified)";
 }
 
 async function refreshAllViewsForDump() {
@@ -1006,13 +1387,11 @@ async function refreshAllViewsForDump() {
     pagesPerBlock: g.pagesPerBlock,
   });
   state.triage = triage;
-  state.enrichedSigs = inspectPartitions(dump.data, triage.signatures);
+  state.enrichedSigs = inspectPartitions(dump.data, triage.signatures, g);
 
   $("ver-size").textContent = `${dump.data.length.toLocaleString()} bytes (${fmtBytes(dump.data.length)})`;
   $("ver-sha").textContent = shaHex;
-  $("ver-bad").textContent = dump.badPages.length
-    ? `${dump.badPages.length} (${dump.badPages.slice(0, 12).join(", ")}${dump.badPages.length > 12 ? "…" : ""})`
-    : dump.crcVerified ? "0 (all pages CRC OK)" : "0 (offline / no sidecar)";
+  $("ver-bad").textContent = badPagesText(dump);
 
   if (triage.planesCheck) {
     const pc = triage.planesCheck;
@@ -1084,18 +1463,18 @@ function renderSignaturesTable(sigs) {
       fullBtn.type = "button";
       fullBtn.addEventListener("click", () => {
         if (!state.dump) return;
-        const slice = carveSlice(state.dump.data, s.offset, s.exactSize);
+        const slice = carveMain(state.dump.data, s.offset, s.exactSize, activeGeom());
         const safe = s.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "part";
         const fname = `${safe}_0x${s.offset.toString(16)}.bin`;
         downloadBlob(fname, slice);
-        setStatus(`Carved exact ${slice.length.toLocaleString()} B (${s.name}) -> ${fname}.`);
+        setStatus(`Carved ${slice.length.toLocaleString()} B (${s.name}) -> ${fname}. ${carveNote(true)}`);
       });
       wrap.appendChild(fullBtn);
     }
 
     const carveBtn = makeEl("button", "btn-sm", "Carve…");
     carveBtn.type = "button";
-    carveBtn.addEventListener("click", () => openCarveDialog(s.offset, s.name, s.exactSize));
+    carveBtn.addEventListener("click", () => openCarveDialog(s.offset, s.name, s.exactSize, true));
     wrap.appendChild(carveBtn);
     act.appendChild(wrap);
     tr.appendChild(act);
@@ -1184,6 +1563,19 @@ function parseMetaGeom(meta) {
   };
 }
 
+// Whether every page not listed as bad is known to have passed its CRC.
+function sidecarsProveCrc(meta, badJson) {
+  if (meta && meta.page_crc === false) return false;
+  if (badJson) return true;
+  // dump.py only writes .badpages.json when a page failed.
+  return Boolean(meta && meta.page_crc === true && meta.bad_page_count === 0);
+}
+
+function metaStartPage(meta) {
+  const start = meta ? meta.start_page ?? meta.startPage : null;
+  return { startPage: Number(start ?? 0) || 0, startPageKnown: start != null };
+}
+
 async function parseUploadedBatch(fileList) {
   const files = [...fileList];
   const bins = files.filter((f) => !f.name.toLowerCase().endsWith(".json"));
@@ -1215,8 +1607,8 @@ async function parseUploadedBatch(fileList) {
       data: buf,
       meta,
       geom,
-      startPage: meta ? Number(meta.start_page ?? meta.startPage ?? 0) || 0 : 0,
-      crcVerified: Boolean(badJson),
+      ...metaStartPage(meta),
+      crcVerified: sidecarsProveCrc(meta, badJson),
       badPages: badJson && Array.isArray(badJson.bad_pages) ? badJson.bad_pages : [],
       healedPages: [],
     });
@@ -1252,9 +1644,8 @@ async function loadFilesBatch(files) {
           state.dump.meta = obj;
           const parsedGeom = parseMetaGeom(obj);
           if (parsedGeom) state.dump.geom = parsedGeom;
-          if (obj.start_page != null || obj.startPage != null) {
-            state.dump.startPage = Number(obj.start_page ?? obj.startPage) || 0;
-          }
+          if (metaStartPage(obj).startPageKnown) Object.assign(state.dump, metaStartPage(obj));
+          state.dump.crcVerified = sidecarsProveCrc(obj, state.dump.crcVerified);
           const profName = obj.profile && obj.profile.name;
           if (profName) {
             const hit = state.catalog.find((c) => c.name === profName);
@@ -1264,7 +1655,7 @@ async function loadFilesBatch(files) {
         } else if (lowerName.endsWith(".badpages.json") && Array.isArray(obj.bad_pages)) {
           state.dump.badPages = obj.bad_pages;
           state.dump.badPageSet = new Set(obj.bad_pages);
-          state.dump.crcVerified = true;
+          state.dump.crcVerified = sidecarsProveCrc(state.dump.meta, obj);
         }
       }
       updateChipSummaryUi();
@@ -1279,7 +1670,7 @@ async function loadFilesBatch(files) {
 
 $("btn-load-file").addEventListener("click", () => $("file-quick-input").click());
 $("file-quick-input").addEventListener("change", async (e) => {
-  const files = e.target.files;
+  const files = [...e.target.files]; // copy first: clearing the input empties its live FileList
   e.target.value = "";
   await loadFilesBatch(files);
 });
@@ -1317,20 +1708,73 @@ function ensureClockOption(hz) {
   sel.value = val;
 }
 
-function applyCfgToForm(cfg) {
-  state.cfg = cfg;
+function fillCfgForm(cfg) {
   ensureClockOption(cfg.clockHz);
   $("cfg-batch").value = String(cfg.batchPages);
   $("cfg-retries").value = String(cfg.maxRetries);
   $("cfg-quad").checked = cfg.quad;
   $("cfg-ecc").checked = cfg.eccOn;
   $("cfg-verify").checked = cfg.verify;
+  updateCfgDirty();
+}
+
+// Records what the board says it is using, and shows it in the form.
+function applyDeviceCfg(cfg) {
+  state.cfg = cfg;
+  fillCfgForm(cfg);
+}
+
+function cfgFromForm() {
+  return {
+    clockHz: Number($("cfg-clock").value),
+    batchPages: Number($("cfg-batch").value),
+    maxRetries: Number($("cfg-retries").value),
+    quad: $("cfg-quad").checked,
+    eccOn: $("cfg-ecc").checked,
+    verify: $("cfg-verify").checked,
+  };
+}
+
+function cfgIsDirty() {
+  if (!state.cfg) return false;
+  return Object.entries(cfgFromForm()).some(([key, value]) => state.cfg[key] !== value);
+}
+
+// Without a known ECC status rule, an ECC-on dump cannot tell good pages from bad ones.
+function enforceRawOnly() {
+  const rawOnly = Boolean(state.deviceProfile && state.deviceProfile.raw_only);
+  $("cfg-ecc").disabled = rawOnly;
+  if (rawOnly) $("cfg-ecc").checked = false;
+  $("cfg-raw-only").hidden = !rawOnly;
+}
+
+function updateCfgDirty() {
+  enforceRawOnly();
+  $("cfg-dirty").hidden = !cfgIsDirty();
+}
+
+// A dump must run with the chip and settings on screen, even if Apply was not clicked.
+async function prepareToRead() {
+  if (boardHasOldCopy()) {
+    throw new Error(`${state.info.name} was changed or deleted after it was armed, so the board still uses the old sizes. ` +
+      "Open the chip in the catalog and arm it again");
+  }
+  if (!cfgIsDirty()) return;
+  if (!$("cfg-form").reportValidity()) throw new Error("fix the highlighted setting first");
+  setStatus("Applying your changed settings...");
+  applyDeviceCfg(await serial.applyConfig(cfgFromForm()));
+}
+
+function adoptDevice({ info, cfg }) {
+  const recognised = info.state !== "unknown" && info.state !== "ambiguous";
+  state.info = info;
+  state.deviceProfile = (recognised &&
+    state.catalog.find((c) => c.name === info.name && c.family === info.family)) || null;
+  if (cfg) applyDeviceCfg(cfg);
 }
 
 async function refreshDeviceInfoAndTelemetry() {
-  const { info, cfg } = await serial.identify();
-  state.info = info;
-  if (cfg) applyCfgToForm(cfg);
+  adoptDevice(await serial.identify());
   if (serial.lastTelemetry && Object.keys(serial.lastTelemetry).length) {
     updateTelemetryUi(serial.lastTelemetry);
   }
@@ -1636,24 +2080,18 @@ document.querySelectorAll(".preset-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const p = DUMP_PRESETS[btn.dataset.preset];
     if (!p) return;
-    applyCfgToForm(p);
-    setStatus(`Preset loaded (${btn.textContent}). Click Apply config to push to device.`);
+    fillCfgForm(p);
+    setStatus(`Preset loaded (${btn.textContent}). Your next dump will use it, or click Apply config to send it now.`);
   });
 });
 
+$("cfg-form").addEventListener("input", updateCfgDirty);
 $("cfg-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
     await withHwBusy(async () => {
-      const cfg = await serial.applyConfig({
-        clockHz: Number($("cfg-clock").value),
-        batchPages: Number($("cfg-batch").value),
-        maxRetries: Number($("cfg-retries").value),
-        quad: $("cfg-quad").checked,
-        eccOn: $("cfg-ecc").checked,
-        verify: $("cfg-verify").checked,
-      });
-      applyCfgToForm(cfg);
+      const cfg = await serial.applyConfig(cfgFromForm());
+      applyDeviceCfg(cfg);
       setStatus(`Config applied: ${fmtMhz(cfg.clockHz)}, ${cfg.quad ? "quad" : "single"}, ECC ${cfg.eccOn ? "on" : "off"}.`);
     });
   } catch (err) {
@@ -1679,6 +2117,7 @@ $("btn-calibrate").addEventListener("click", async () => {
       if (telemetry.calBestHz) {
         ensureClockOption(telemetry.calBestHz);
         if (state.cfg) state.cfg.clockHz = telemetry.calBestHz;
+        updateCfgDirty();
         setStatus(`Auto-calibration selected ${fmtMhz(telemetry.calBestHz)}.`);
       } else {
         setStatus("Calibration finished (check wiring if no step passed).");
@@ -1708,42 +2147,27 @@ async function runCapture(mode) {
     renderRepairSlots();
   }
 
-  let lastRes = null;
-  for (let c = 0; c < copies; c++) {
-    const label = mode === "range" ? `Range peek (${count} pages from #${startPage})` : `Full dump ${c + 1}/${copies}`;
-    setStatus(`Streaming ${label}...`);
-    const res = await serial.streamPages({
-      mode,
-      startPage,
-      count,
-      onHeader: (_geom, total) => {
-        prog.max = total || 1;
-        prog.value = 0;
-      },
-      onProgress: ({ done, total, mbps }) => {
-        prog.value = done;
-        $("dump-progress-text").textContent = `${done} / ${total} pages`;
-        $("dump-speed-text").textContent = `${mbps.toFixed(2)} MB/s`;
-        state.speedSamples.push(mbps);
-        if (state.speedSamples.length > 160) state.speedSamples.shift();
-        drawSpeedGraph();
-      },
-    });
-    const geom = {
-      pageSize: res.geom.pageSize,
-      spareSize: res.geom.spareSize,
-      pagesPerBlock: res.geom.pagesPerBlock,
-      totalBlocks: mode === "range" ? Math.ceil(res.geom.totalPages / Math.max(1, res.geom.pagesPerBlock)) : res.geom.totalBlocks,
-      totalPages: res.geom.totalPages,
-      bbm: state.activeProfile ? state.activeProfile.bbm : DEFAULT_BBM,
-    };
-    const name = mode === "range" ? `range_${startPage}_${count}.bin` : `dump_pass${c + 1}.bin`;
-    const dumpObj = {
+  await prepareToRead();
+  const chipProfile = state.deviceProfile;
+  const chipName = (state.info && state.info.name) || null;
+
+  const toDump = (res, name, truncated) => {
+    const framed = Boolean(res.geom.flags & FLAG_PAGECRC);
+    return {
       name,
       data: res.data,
-      geom,
+      geom: {
+        pageSize: res.geom.pageSize,
+        spareSize: res.geom.spareSize,
+        pagesPerBlock: res.geom.pagesPerBlock,
+        totalBlocks: mode === "range" ? Math.ceil(res.geom.totalPages / Math.max(1, res.geom.pagesPerBlock)) : res.geom.totalBlocks,
+        totalPages: res.geom.totalPages,
+        bbm: chipProfile ? chipProfile.bbm : DEFAULT_BBM,
+      },
       startPage,
-      crcVerified: true,
+      startPageKnown: true,
+      captured: true,
+      crcVerified: framed,
       badPages: res.badPages,
       healedPages: [],
       meta: {
@@ -1751,16 +2175,65 @@ async function runCapture(mode) {
         ecc_on: Boolean(res.geom.flags & 0x01),
         quad: Boolean(res.geom.flags & 0x02),
         verify: Boolean(res.geom.flags & 0x04),
-        profile: state.activeProfile ? { name: state.activeProfile.name } : (state.info && state.info.name ? { name: state.info.name } : undefined),
+        truncated,
+        profile: chipName ? { name: chipName } : undefined,
       },
     };
-    lastRes = dumpObj;
-    if (copies > 1) addRepairSlot(dumpObj);
-  }
-  if (lastRes) {
+  };
+  const show = async (dump) => {
     state.explicitProfileOverride = false;
-    await setActiveDump(lastRes);
-    setStatus(`Capture complete: ${lastRes.name} (${lastRes.badPages.length} bad CRC page(s)).`);
+    state.activeProfile = chipProfile;
+    await setActiveDump(dump);
+    updateChipSummaryUi();
+  };
+
+  let lastRes = null;
+  try {
+    for (let c = 0; c < copies; c++) {
+      const label = mode === "range" ? `Range peek (${count} pages from #${startPage})` : `Full dump ${c + 1}/${copies}`;
+      setStatus(`Streaming ${label}...`);
+      const res = await serial.streamPages({
+        mode,
+        startPage,
+        count,
+        onHeader: (_geom, total) => {
+          prog.max = total || 1;
+          prog.value = 0;
+        },
+        onProgress: ({ done, total, mbps }) => {
+          prog.value = done;
+          $("dump-progress-text").textContent = `${done} / ${total} pages`;
+          $("dump-speed-text").textContent = `${mbps.toFixed(2)} MB/s`;
+          state.speedSamples.push(mbps);
+          if (state.speedSamples.length > 160) state.speedSamples.shift();
+          drawSpeedGraph();
+        },
+      });
+      lastRes = toDump(res, mode === "range" ? `range_${startPage}_${count}.bin` : `dump_pass${c + 1}.bin`, false);
+      if (copies > 1) addRepairSlot(lastRes);
+    }
+  } catch (err) {
+    throw new Error(`${err.message}. ${await keepWhatArrived(err.partial)}`);
+  }
+  await show(lastRes);
+  setStatus(`Capture complete: ${lastRes.name} (${lastRes.badPages.length} bad CRC page(s)).`);
+
+  // The link broke. Keep the most complete data we have, and say what it is.
+  async function keepWhatArrived(partial) {
+    if (lastRes) {
+      await show(lastRes);
+      return `Kept the last complete pass, ${lastRes.name}.`;
+    }
+    if (!partial) return "No pages arrived.";
+    const sameChip = String(metaChipId(state.dump && state.dump.meta)) === String([partial.geom.mfrId, partial.geom.devId]);
+    if (state.dump && state.dump.captured && sameChip && state.dump.data.length >= partial.data.length) {
+      return `Your earlier capture ${state.dump.name} is still loaded.`;
+    }
+    const name = mode === "range" ? `range_${startPage}_${count}.partial.bin` : "dump.partial.bin";
+    await show(toDump(partial, name, true));
+    const total = partial.geom.totalPages;
+    return `The dump is incomplete: kept ${partial.pagesReceived} of ${total} pages. ` +
+      `Pages ${startPage + partial.pagesReceived} to ${startPage + total - 1} are missing.`;
   }
 }
 
@@ -1780,12 +2253,26 @@ $("btn-range").addEventListener("click", async () => {
   }
 });
 
+function metaChipId(meta) {
+  const g = (meta && meta.geometry) || {};
+  const id = [g.mfr_id ?? g.mfrId, g.dev_id ?? g.devId];
+  return id.every(Number.isInteger) && id.some((b) => b !== 0) ? id : null;
+}
+
 $("btn-heal").addEventListener("click", async () => {
   if (!state.dump || !state.dump.badPages.length) return;
   const dump = state.dump;
   const g = activeGeom();
   if (!g.pageSize) {
     setStatus("Cannot heal: unknown page size. Assign a chip profile or load .meta.json first.");
+    return;
+  }
+  // A range dump that doesn't say where it starts can't be healed: page 3 of the
+  // file could be any page of the chip, and a wrong page would still pass its CRC.
+  const askedPages = (dump.geom && dump.geom.totalPages) || Math.floor(dump.data.length / g.pageSize);
+  if (!dump.startPageKnown && askedPages < g.pagesPerBlock * g.totalBlocks) {
+    setStatus("Cannot heal: this is only part of a chip, and its .meta.json does not say which page it starts at. " +
+      'Add "start_page" to the .meta.json (the --start-page value used for the dump) and load it again.');
     return;
   }
   const basePage = dump.startPage || 0;
@@ -1795,6 +2282,7 @@ $("btn-heal").addEventListener("click", async () => {
 
   try {
     await withHwBusy(async () => {
+      await prepareToRead();
       setStatus(`Healing ${relPending.length} bad page(s) via batched 'X' (max ${REREAD_MAX}/batch)...`);
       await serial.streamPages({
         mode: "reread",
@@ -1802,6 +2290,10 @@ $("btn-heal").addEventListener("click", async () => {
         onHeader: (hdrGeom) => {
           if (hdrGeom.pageSize !== g.pageSize) {
             throw new Error(`Page size mismatch: device=${hdrGeom.pageSize} B vs loaded dump=${g.pageSize} B`);
+          }
+          const dumpId = metaChipId(dump.meta);
+          if (dumpId && (dumpId[0] !== hdrGeom.mfrId || dumpId[1] !== hdrGeom.devId)) {
+            throw new Error(`this dump is from a different chip (${fmtId(dumpId)}) than the one connected (${fmtId([hdrGeom.mfrId, hdrGeom.devId])})`);
           }
         },
         onPage: (chipPageIdx, pageBytes, ok) => {
@@ -1855,7 +2347,9 @@ $("btn-dl-meta").addEventListener("click", () => {
       total_pages: g.pageSize ? Math.floor(state.dump.data.length / g.pageSize) : 0,
     },
     profile: state.activeProfile ? { name: state.activeProfile.name } : prev.profile,
-    start_page: state.dump.startPage || 0,
+    // Left out when unknown: a made-up 0 would let Heal fetch the wrong pages later.
+    start_page: state.dump.startPageKnown ? state.dump.startPage : undefined,
+    page_crc: Boolean(state.dump.crcVerified),
     bad_page_count: state.dump.badPages.length,
     sha256: state.dump.sha256,
   };
@@ -1988,7 +2482,7 @@ function drawHeatmap() {
   }
 
   $("heatmap-caption").textContent =
-    `${totalPages.toLocaleString()} pages (${dump.crcVerified ? "CRC-verified" : "unverified offline"}) · ${healedSet.size} healed · ${badSet.size} CRC bad. Click any cell to inspect in Hex.`;
+    `${totalPages.toLocaleString()} pages (${dump.crcVerified ? "CRC-verified" : dump.repair ? "repaired, not CRC-verified" : "unverified offline"}${isIncomplete(dump) ? ", incomplete dump" : ""}) · ${healedSet.size} healed · ${badSet.size} ${dump.repair ? "unresolved" : "CRC bad"}. Click any cell to inspect in Hex.`;
   $("badpages-preview").textContent = badSet.size
     ? `Bad pages: ${[...badSet].sort((a, b) => a - b).slice(0, 24).join(", ")}${badSet.size > 24 ? "…" : ""}`
     : "";
@@ -2007,7 +2501,7 @@ $("heatmap-canvas").addEventListener("mousemove", (e) => {
   const p = row * grid.cols + col;
   if (p < 0 || p >= grid.totalPages) { tip.hidden = true; return; }
   const blkText = grid.pagesPerBlock > 0 ? `Block ${Math.floor(p / grid.pagesPerBlock)}` : "Linear";
-  const status = state.dump.badPageSet.has(p) ? "CRC BAD"
+  const status = state.dump.badPageSet.has(p) ? (state.dump.repair ? "UNRESOLVED" : "CRC BAD")
     : state.dump.healedPageSet.has(p) ? "HEALED"
     : state.dump.crcVerified ? "CRC OK" : "OFFLINE";
   tip.textContent = `Page ${p + (state.dump.startPage || 0)} · ${blkText} · ${fmtHexOff(p * grid.pageSize)} · ${status}`;
@@ -2265,11 +2759,17 @@ function applySidecarsToRepairSlots(jsonMap) {
       if (lowerName === `${sLower}.badpages.json` || lowerName === `${sStem}.badpages.json`) {
         if (Array.isArray(obj.bad_pages)) {
           slot.badPages = obj.bad_pages;
+          slot.crcVerified = sidecarsProveCrc(slot.meta, obj);
           matched++;
         }
       } else if (lowerName === `${sLower}.meta.json` || lowerName === `${sStem}.meta.json`) {
         const g = parseMetaGeom(obj);
-        if (g) { slot.geom = g; matched++; }
+        if (g) {
+          Object.assign(slot, metaStartPage(obj), {
+            geom: g, meta: obj, crcVerified: sidecarsProveCrc(obj, slot.crcVerified),
+          });
+          matched++;
+        }
       }
     }
   }
@@ -2313,8 +2813,7 @@ async function handleRepairFiles(fileList) {
 
 $("btn-add-repair").addEventListener("click", () => $("repair-files-input").click());
 $("repair-files-input").addEventListener("change", async (e) => {
-  if (!e.target.files || !e.target.files.length) return;
-  const files = e.target.files;
+  const files = [...e.target.files]; // copy first: clearing the input empties its live FileList
   e.target.value = "";
   await handleRepairFiles(files);
 });
@@ -2341,13 +2840,43 @@ dropzone.addEventListener("drop", async (e) => {
   await handleRepairFiles(e.dataTransfer.files);
 });
 
+// The merged dump, with honest health: only bytes copied from CRC-good pages that
+// agree count as verified. A vote is a best guess, and a tie is a bad page.
+function repairedDump(res, slots, geom) {
+  const source = slots.find((s) => s.startPageKnown) || slots[0];
+  const described = slots.find((s) => s.meta);
+  const noGuesses = res.majorityPages === 0 && res.majorityFixes === 0 && res.unresolvable === 0;
+  // A page no copy read cleanly is still suspect, even where the vote was decisive.
+  const neverRead = slots[0].badPages.filter((p) => slots.every((s) => s.badPages.includes(p)));
+  const badPagesAvoided = res.strategy === "crc-guided" || slots.every((s) => !s.badPages.length);
+  return {
+    name: "repaired.bin",
+    data: res.repairedData,
+    geom,
+    startPage: source.startPage || 0,
+    startPageKnown: Boolean(source.startPageKnown),
+    crcVerified: noGuesses && badPagesAvoided && slots.every((s) => s.crcVerified),
+    badPages: [...new Set([...res.unresolvedPages, ...neverRead])].sort((a, b) => a - b),
+    healedPages: [],
+    repair: { unresolvable: res.unresolvable },
+    meta: described ? {
+      geometry: described.meta.geometry,
+      profile: described.meta.profile,
+      truncated: slots.some(isIncomplete),
+    } : null,
+  };
+}
+
 $("btn-run-repair").addEventListener("click", () => {
   try {
     const strategy = $("repair-strategy").value;
     const slotWithGeom = state.repairSlots.find((s) => s.geom && s.geom.pageSize);
     const ps = (slotWithGeom && slotWithGeom.geom.pageSize) || activeGeom().pageSize || 0;
-    const res = repairDumps(state.repairSlots, { pageSize: ps, strategy });
+    const slots = [...state.repairSlots];
+    const res = repairDumps(slots, { pageSize: ps, strategy });
     state.repairResult = res;
+    const repairedGeom = (slotWithGeom && slotWithGeom.geom) || activeGeom();
+    res.toDump = () => repairedDump(res, slots, repairedGeom.pageSize ? repairedGeom : null);
     $("repair-summary").textContent =
       `Strategy: ${res.strategy} · ${res.totalDifferences.toLocaleString()} diff byte(s) · ` +
       `${res.majorityFixes.toLocaleString()} majority fixed · ${res.unresolvable.toLocaleString()} unresolved` +
@@ -2370,15 +2899,7 @@ $("btn-run-repair").addEventListener("click", () => {
       btn.type = "button";
       btn.addEventListener("click", async () => {
         if (!state.dump || state.dump.data.length !== res.repairedData.length) {
-          const fallbackGeom = (slotWithGeom && slotWithGeom.geom) || activeGeom();
-          await setActiveDump({
-            name: "repaired.bin",
-            data: res.repairedData,
-            geom: fallbackGeom.pageSize ? fallbackGeom : null,
-            crcVerified: true,
-            badPages: [],
-            healedPages: [],
-          });
+          await setActiveDump(res.toDump());
         }
         jumpToHexOffset(s.offset);
       });
@@ -2412,16 +2933,7 @@ $("btn-run-repair").addEventListener("click", () => {
 $("btn-load-repaired").addEventListener("click", async () => {
   if (!state.repairResult) return;
   try {
-    const slotWithGeom = state.repairSlots.find((s) => s.geom && s.geom.pageSize);
-    const geom = (slotWithGeom && slotWithGeom.geom) || activeGeom();
-    await setActiveDump({
-      name: "repaired.bin",
-      data: state.repairResult.repairedData,
-      geom: geom.pageSize ? geom : null,
-      crcVerified: true,
-      badPages: [],
-      healedPages: [],
-    });
+    await setActiveDump(state.repairResult.toDump());
     setStatus("Loaded repaired binary as active dump.");
   } catch (err) {
     setStatus(`Load repaired failed: ${err.message}`);
@@ -2464,10 +2976,24 @@ $("strings-minlen").addEventListener("change", () => {
   renderStringsTable();
 });
 
-function openCarveDialog(offset = 0, label = "slice", suggestedLen = null) {
+function hasSpareArea() {
+  const g = activeGeom();
+  return g.pageSize > 0 && g.spareSize > 0;
+}
+
+// Says what a carved file holds, so raw NAND bytes are never mistaken for clean firmware.
+function carveNote(firmwareOnly) {
+  if (!activeGeom().pageSize) return "Page layout unknown: if this is a raw NAND dump, pick its chip profile and carve again.";
+  if (!hasSpareArea()) return "";
+  return firmwareOnly ? "Spare/OOB bytes left out." : "Raw bytes, spare/OOB included.";
+}
+
+function openCarveDialog(offset = 0, label = "slice", suggestedLen = null, firmwareOnly = false) {
   setDialogError("carve-dlg-error", "");
   $("carve-start").value = fmtHexOff(offset);
-  const avail = state.dump ? Math.max(0, state.dump.data.length - offset) : 0;
+  $("carve-skip-row").hidden = !hasSpareArea();
+  $("carve-skip-oob").checked = firmwareOnly && hasSpareArea();
+  const avail = state.dump ? mainBytesAfter(state.dump.data.length, offset, firmwareOnly ? activeGeom() : {}) : 0;
   const defLen = suggestedLen && suggestedLen > 0 ? Math.min(avail, suggestedLen) : Math.min(avail, 65536);
   $("carve-length").value = String(defLen);
   const safe = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "slice";
@@ -2485,11 +3011,14 @@ $("carve-form").addEventListener("submit", (e) => {
     setDialogError("carve-dlg-error", "Enter a valid start offset within the dump and a positive byte length.");
     return;
   }
-  const slice = carveSlice(state.dump.data, off, len);
+  const firmwareOnly = $("carve-skip-oob").checked;
+  const slice = firmwareOnly
+    ? carveMain(state.dump.data, off, len, activeGeom())
+    : carveSlice(state.dump.data, off, len);
   const name = $("carve-name").value.trim() || "carved_slice.bin";
   downloadBlob(name, slice);
   carveDialog.close();
-  setStatus(`Carved ${slice.length.toLocaleString()} bytes from ${fmtHexOff(off)} -> ${name}.`);
+  setStatus(`Carved ${slice.length.toLocaleString()} bytes from ${fmtHexOff(off)} -> ${name}. ${carveNote(firmwareOnly)}`);
 });
 
 // ---- Target UART Console ----

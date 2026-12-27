@@ -452,10 +452,14 @@ def dump_family(flags):
     return "spi-nor" if flags & FLAG_NOR else "spi-nand"
 
 
-def write_metadata(out_path, geom, byte_count, result=None, profile=None):
-    """Write the <out_path>.meta.json sidecar next to the dump."""
+def write_metadata(out_path, geom, byte_count, result=None, profile=None, start_page=0):
+    """Write the <out_path>.meta.json sidecar next to the dump.
+
+    `start_page` is the chip page the file starts at. Without it a range dump
+    can't be healed: its bad pages would be re-read from the wrong place."""
     meta = {
         "geometry": geom,
+        "start_page": start_page,
         "ecc_on": bool(geom["flags"] & FLAG_ECC_ON),
         "quad": bool(geom["flags"] & FLAG_QUAD),
         "verify": bool(geom["flags"] & FLAG_VERIFY),
@@ -581,10 +585,27 @@ def send_reread_request(sock, page_indices):
     return _read_dump_header_or_refusal(sock, "X")
 
 
+def dump_start_page(meta):
+    """The chip page a dump starts at, from its .meta.json.
+
+    Range dumps made before `start_page` was recorded raise ValueError: guessing
+    0 would heal them with pages from the wrong part of the chip."""
+    if meta.get("start_page") is not None:
+        return int(meta["start_page"])
+    geom = meta["geometry"]
+    if geom["total_pages"] < geom["total_blocks"] * geom["pages_per_block"]:
+        raise ValueError("this is a range dump, but its .meta.json has no start_page; "
+                         "add the --start-page value it was made with")
+    return 0
+
+
 def heal_badpages(sock, dump_path, bad_pages, page_size, batch_size=REREAD_MAX,
-                  request_fn=None):
+                  request_fn=None, start_page=0, chip_id=None):
     """Re-read only `bad_pages` from the device and patch CRC-good pages in place.
 
+    `bad_pages` count from the start of the file; `start_page` is the chip page
+    the file starts at (0 for a full dump, --start-page for a range dump).
+    `chip_id` is the (mfr, dev) ID the dump was made from; another chip is refused.
     Returns (healed_pages, still_bad_pages). Only pages whose proto-v2 CRC seal
     passes overwrite the existing file.
     """
@@ -596,11 +617,15 @@ def heal_badpages(sock, dump_path, bad_pages, page_size, batch_size=REREAD_MAX,
     with open(dump_path, "r+b") as fh:
         for i in range(0, len(unique_pages), batch_size):
             batch = unique_pages[i:i + batch_size]
-            geom = req(sock, batch)
+            geom = req(sock, [start_page + idx for idx in batch])
             if geom["page_size"] != page_size:
                 raise ValueError(
                     f"page size mismatch: dump {page_size}, device {geom['page_size']}"
                 )
+            found = (geom["mfr_id"], geom["dev_id"])
+            if chip_id and any(chip_id) and chip_id != found:
+                raise ValueError("this dump is from a different chip (ID %02X %02X) than the "
+                                 "one connected (%02X %02X)" % (*chip_id, *found))
             if geom["total_pages"] != len(batch):
                 raise ValueError(
                     f"page count mismatch: asked {len(batch)}, got {geom['total_pages']}"
@@ -630,6 +655,9 @@ def parse_args(argv=None):
     ap.add_argument("--chip", help="Push this chip's profile from db/ before dumping "
                     "(the device still checks it against the chip's ID). Remembered "
                     "for this ID in dump.config.json.")
+    ap.add_argument("--allow-low-voltage", dest="allow_low_voltage", action="store_true",
+                    help="Do not ask before using a chip that runs below 3 V. Only for a chip "
+                    "wired through a level shifter: the ESP32 drives 3.3 V.")
     ap.add_argument("--start-page", dest="start_page", type=int,
                     help="Range dump (session v4 'R'): starting page index.")
     ap.add_argument("--pages", type=int,
@@ -651,7 +679,48 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def prepare_profile(sock, chip, saved):
+def confirm_low_voltage(flat, allowed):
+    """Stop before arming a part that 3.3 V can destroy, unless its wiring is confirmed."""
+    print(f"[!] {flat['name']} is a {flat['vcc_mv'] / 1000:.1f} V chip and the ESP32 drives "
+          "3.3 V, which can destroy it.")
+    print("    If it is wired straight to the ESP32, disconnect it now: reading its ID has "
+          "already powered it.")
+    if allowed:
+        return
+    if not sys.stdin.isatty():
+        raise ValueError("Stopped, nothing was sent. If the chip is wired through a level "
+                         "shifter, run again with --allow-low-voltage.")
+    reply = input("    Is it wired through a level shifter, with a 1.8 V supply? [y/N] ")
+    if reply.strip().lower() not in ("y", "yes"):
+        raise ValueError("Stopped, nothing was sent.")
+
+
+def refuse_ecc_on_raw_only(name, ecc):
+    if ecc:
+        raise ValueError(f"{name} can only be dumped raw: we don't know how it reports read "
+                         "errors, so with ECC on nobody can tell good pages from bad ones. "
+                         "Leave out --ecc on.")
+
+
+def force_ecc_off(sock, name, info):
+    if (info.get("session_ver") or 1) < 5:
+        raise ValueError(f"{name} can only be dumped with ECC off, and this firmware is too "
+                         "old to be told so. Update the firmware first.")
+    configure_device(sock, ecc=False)
+    print(f"[*] ECC off: {name} can only be dumped raw.")
+
+
+def is_raw_only_name(name):
+    """Whether the profile the board already holds came from a raw-only database entry."""
+    from tools import chipdb
+    try:
+        db = chipdb.load_db()
+        return name in db["chips"] and chipdb.flatten(db, name)["raw_only"]
+    except (ImportError, chipdb.ChipDBError):
+        return False    # the firmware then reports every page as uncorrectable, not as clean
+
+
+def prepare_profile(sock, chip, saved, allow_low_voltage=False, ecc=None):
     """Run the pre-dump session. Returns the profile identity for the meta
     sidecar, or None for pre-v4 firmware. `saved` is dump.config.json; a chip
     picked by --chip or at the prompt is remembered there for this ID."""
@@ -690,13 +759,22 @@ def prepare_profile(sock, chip, saved):
                     print(f"    Hint: {h}. Name the part with --chip.")
             except chipdb.ChipDBError:
                 pass
+        if info["state"] == "pushed" and is_raw_only_name(info["name"]):
+            refuse_ecc_on_raw_only(info["name"], ecc)
+            force_ecc_off(sock, info["name"], info)
         return {"name": info["name"], "source": info["state"], "family": info["family"]}
 
+    if flat["raw_only"]:
+        refuse_ecc_on_raw_only(flat["name"], ecc)
+    if chipdb.is_low_voltage(flat):
+        confirm_low_voltage(flat, allow_low_voltage)
     blob = chipdb.pack_blob(flat)
     print(f"[*] Pushing profile {flat['name']} ({len(blob)} B, CRC "
           f"0x{struct.unpack('<I', blob[-4:])[0]:08X})...")
     push_and_arm(sock, flat, blob, info)
     print(f"[+] Device verified and armed {flat['name']}.")
+    if flat["raw_only"]:
+        force_ecc_off(sock, flat["name"], info)
     if remember:
         did = detected_id(info, flat["family"]) or (flat["id_mfr"], flat["id_dev"], flat["id_dev2"])
         saved["chips"] = dict(saved.get("chips") or {},
@@ -747,7 +825,8 @@ def main(argv=None):
 
     print("[+] Connected!")
     try:
-        profile = prepare_profile(sock, args.chip, saved)
+        profile = prepare_profile(sock, args.chip, saved, args.allow_low_voltage,
+                                  ecc=args.ecc == "on")
         want_cfg = any(v is not None for v in (args.clock, args.ecc, args.retries, args.batch)) \
             or args.quad or args.single or args.no_verify
         if want_cfg:
@@ -775,7 +854,10 @@ def main(argv=None):
             with open(bad_path) as f:
                 bad_list = json.load(f).get("bad_pages", [])
             with open(meta_path) as f:
-                page_size = json.load(f)["geometry"]["page_size"]
+                meta = json.load(f)
+            page_size = meta["geometry"]["page_size"]
+            start_page = dump_start_page(meta)
+            chip_id = (meta["geometry"].get("mfr_id", 0), meta["geometry"].get("dev_id", 0))
         except (OSError, ValueError, KeyError) as e:
             print(f"[!] Cannot load sidecars for {dump_path}: {e}")
             sock.close()
@@ -786,7 +868,8 @@ def main(argv=None):
             return
         print(f"[*] Re-reading {len(bad_list)} bad page(s) in place via 'X'...")
         try:
-            healed, still_bad = heal_badpages(sock, dump_path, bad_list, page_size)
+            healed, still_bad = heal_badpages(sock, dump_path, bad_list, page_size,
+                                              start_page=start_page, chip_id=chip_id)
         except (SessionError, IOError, ValueError) as e:
             print(f"[!] Repair failed: {e}")
             sock.close()
@@ -865,7 +948,8 @@ def main(argv=None):
         with open(out_file, 'wb') as f:
             res = receive_pages(sock, geom, f, progress)
 
-        write_metadata(out_file, geom, res.bytes_received, res, profile)
+        write_metadata(out_file, geom, res.bytes_received, res, profile,
+                       start_page=args.start_page or 0)
         el = time.time() - start_time
         avg = res.bytes_received / el / (1024 * 1024) if el > 0 else 0
         print(f"\n[*] Dump complete! Saved to {out_file}")

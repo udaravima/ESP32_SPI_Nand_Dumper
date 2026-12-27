@@ -1,0 +1,8 @@
+# Shared by imported SPI NAND chips (tools/import_spinand.py).
+nand-generic2:
+  ecc:
+    scheme: generic2            # SR[5:4]: 0 clean, 1 fixed, 2 lost
+    status2_reg: null
+  qe: {has: false}              # quad needs a vendor bit we have not recorded: read single
+  oob_layout:                   # regions not imported; marker where Linux looks for it
+    bbm: {offset: 0, length: 1, good: 0xFF, pages: [first]}

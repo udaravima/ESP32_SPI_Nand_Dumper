@@ -1,4 +1,5 @@
 import copy
+import re
 
 import pytest
 
@@ -20,8 +21,9 @@ def _decode(scheme, status):
 # ---- the shipped DB -------------------------------------------------------------
 def test_shipped_db_validates_without_warnings(db):
     flats, warnings = cdb.validate_db(db)
-    assert {n for n, f in flats.items() if f["family"] == "spi-nand"} == \
-        {"MT29F2G01ABAGD", "DS35Q1GA"}
+    nand = [f for f in flats.values() if f["family"] == "spi-nand"]
+    assert {f["name"] for f in nand if f["resident"]} == {"MT29F2G01ABAGD", "DS35Q1GA"}
+    assert len(nand) > 50                                               # import_spinand.py
     assert sum(f["family"] == "spi-nor" for f in flats.values()) > 300   # flashrom seed
     assert warnings == []
 
@@ -186,5 +188,5 @@ def test_blob_transport_checks_fail_closed(db, corrupt, code):
 def test_cli_lists_db(capsys):
     assert cdb.main([]) == 0
     out = capsys.readouterr().out
-    assert "spi-nand: 2 chips, 2 resident" in out
+    assert re.search(r"spi-nand: \d+ chips, 2 resident", out)
     assert "MT29F2G01ABAGD" in out and "W25Q128.V" not in out   # NOR only with --list

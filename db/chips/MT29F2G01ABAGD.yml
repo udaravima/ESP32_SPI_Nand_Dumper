@@ -8,3 +8,4 @@ MT29F2G01ABAGD:
   resident: true
   datasheet: "docs/datasheets/m79a-2gb-1-8v-nand-spi.pdf (M79A family; that file is the 1.8 V variant)"
   notes: "2Gb SLC, 8-bit/512 on-die ECC; block RA6 selects the plane"
+  confirmed: "dumped on real hardware with an earlier release"

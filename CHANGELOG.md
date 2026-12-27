@@ -6,6 +6,53 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **OpenFlash Studio: mouse clicks did nothing on five of the six tabs in Chrome.**
+  The hidden UART panel lay on top of the others and swallowed every click.
+- **OpenFlash Studio: "Load .bin" and "Add dump(s)" silently ignored the chosen files.**
+- **Carving from a raw NAND dump** mixed spare/OOB bytes into the firmware and cut its
+  end off. Carving a detected signature now leaves the spare bytes out; "Carve custom
+  range" still cuts raw bytes unless "Firmware only" is ticked.
+- **Healing a range dump** could fetch the wrong chip pages and report them as
+  recovered (Studio and `dump.py --fix-badpages`). `dump.py` now records `start_page`
+  in `.meta.json`. A range dump without it, or a dump from a different chip, is
+  refused instead of being patched with wrong data.
+- **Repaired dumps** were always labelled "all pages CRC OK". Pages that are unresolved, or
+  that failed their CRC in every copy, are now listed (and can be healed), and a dump merged by vote is no longer called verified.
+- **The chip name on screen, and in exported metadata,** could be a profile armed for an
+  earlier chip. It now comes from the connected board.
+- **A link that drops mid-dump** no longer loses the pages already received.
+  The result is marked as an incomplete dump, also after saving and reopening it.
+- **Changed settings** (clock, ECC, presets...) are now used by the next dump, range peek
+  or heal even if "Apply config" was not clicked, with a note while they are pending.
+- Blue buttons no longer turn white-on-white under the mouse.
+- Clean `dump.py` dumps are shown as CRC-verified instead of "unverified".
+
+### Added
+- **"Add chip" form in OpenFlash Studio** for SPI NAND chips that are not in the list. It
+  starts from the ID the board read, from a held-back chip, or empty. It explains mistakes
+  next to the field, shows the capacity while you type, and can read the layout from a chip
+  that describes itself (ONFI). Your chips can be edited, deleted, downloaded as a
+  `db/chips/` file and loaded again. They are stored in the browser. After an armed chip is
+  changed, the Studio refuses to read until it is armed again.
+- `vcc_mv: null` in a chip file means "not known"; `tools/chipdb.py` refuses it.
+- **56 more SPI NAND chips, imported from other open projects** (`tools/import_spinand.py`).
+  A chip is only taken when at least two of Linux, ufprog and xfel describe it the same way
+  and nothing about it needs a step the firmware lacks. None is confirmed by a real dump
+  yet. 24 of them run at 1.8 V and 8 can only be dumped raw. No reflash needed.
+- **OpenFlash Studio shows how well each chip is known**: confirmed by a dump, listed by N
+  projects, or from its datasheet. 193 more SPI NAND chips can be found but are held back,
+  each with its reason, including the common Winbond W25N parts (they need a firmware change).
+- **1.8 V chips need a confirmation before they are armed**, in the Studio and in `dump.py`.
+  Scripts must now pass `--allow-low-voltage` for them. This also applies to the 100 SPI NOR
+  chips below 3 V that were already in the database, but only when a profile is sent: a NOR
+  chip that the board recognises by itself (SFDP) is still used without a question.
+- **Raw-only chips are always dumped with ECC off**, even if the board had it switched on.
+- Searching the chip list by an alias now also works for SPI NOR parts.
+- Browser tests for OpenFlash Studio (`tests/test_web_ui.py`): real Chrome driven
+  against a fake chip (`tests/fake_chip.py`). They run with `pytest`, and are skipped
+  locally when Playwright or Chrome is not installed.
+
 ## [4.0.0-rc.4] - 2026-12-27
 
 Pre-release shipping **OpenFlash Studio v2.0 (`web/`)**, the pure-stdlib

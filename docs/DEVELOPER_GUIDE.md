@@ -82,8 +82,9 @@ over USB/Serial), `"SERP"` (`flashrom serprog`), or TCP clients.
 | [`tools/triage_dump.py`](../tools/triage_dump.py) | Fast stdlib triage: SHA-256, Shannon entropy, erased/zero `%`, plane check, 11 firmware signatures |
 | [`tools/chipdb.py`](../tools/chipdb.py) | Load, validate, resolve, flatten `db/`, and pack 138-byte `PRF` blobs |
 | [`tools/gen_profiles.py`](../tools/gen_profiles.py) | Emit `src/nand_profiles_generated.h` (and `--golden` test blobs) from `db/` |
-| [`tools/gen_web_catalog.py`](../tools/gen_web_catalog.py) | Emit `web/chips_catalog.json` (all 397 chips + `PRF` hex blobs) from `db/` |
+| [`tools/gen_web_catalog.py`](../tools/gen_web_catalog.py) | Emit `web/chips_catalog.json` (all 453 chips + `PRF` hex blobs, plus the held-back list) from `db/` |
 | [`tools/import_flashrom.py`](../tools/import_flashrom.py) | Import SPI NOR chip definitions from flashrom into `db/chips/spi-nor/flashrom-*.yml` |
+| [`tools/import_spinand.py`](../tools/import_spinand.py) | Import SPI NAND chips that several open projects agree on into `db/chips/spi-nand/imported-*.yml`; the rest go to `db/review/spi-nand.yml` with a reason |
 | [`tools/chips_yml_to_db.py`](../tools/chips_yml_to_db.py) | One-shot converter from legacy v3 `chips.yml` |
 | [`tools/export_jlcpcb_cpl.py`](../tools/export_jlcpcb_cpl.py) | Convert KiCad `*-pos.csv` into exact JLCPCB CPL + SMD Economic PCBA BOM/CPL pairs |
 | [`tools/studio_server.py`](../tools/studio_server.py) | Stdlib HTTP + RFC 6455 WebSocket companion bridge (`/ws/tcp`, `/ws/serial`, `/api/*`, loopback-locked) for OpenFlash Studio |
@@ -102,13 +103,15 @@ Session v5) and 100% offline `.bin` analysis:
 | [`web/hexview.js`](../web/hexview.js) | Virtualized Hex + ASCII + Main/OOB/BBM viewer capping virtual scroll height at `8,000,000 px` for 256 MiB files |
 | [`web/serial_client.js`](../web/serial_client.js) | Persistent WebSerial `NBIN` client (`I`/`C`/`P`/`A`/`G`/`R`/`X` w/ per-64-page re-knock, `E_BAD_RANGE` teardown) + Carrier v2.1 menu actions |
 | [`web/pinout.js`](../web/pinout.js) | Accessible inline SVGs matching Carrier v2.1 (`J2` 2×4, `J5` 1×3 UART, SOIC-8 clip, 24xx I2C) |
-| [`web/chips_catalog.json`](../web/chips_catalog.json) | Generated catalog of all 397 chips + exact 138-byte `PRF` schema v2 hex blobs |
+| [`web/chips_catalog.json`](../web/chips_catalog.json) | Generated catalog of all 453 chips + exact 138-byte `PRF` schema v2 hex blobs. Each chip also has `listed_by`, `confirmed`, `raw_only` and `low_voltage`; `held_back` lists parts that have no blob and cannot be armed; `nand_templates` and `blob_fields` let the Add chip form build a profile without repeating the vendor logic |
+| [`web/custom_chip.js`](../web/custom_chip.js) | A person's own SPI NAND chips, without DOM: `checkChip` (same rules as `chipdb.check_flat`), `buildBlob` (fills a Python-made template), and the `db/chips/` YAML reader and writer |
+| [`web/chip_form.js`](../web/chip_form.js) | The Add chip dialog: fields, messages, live size. Storage (`localStorage`, key `my-chips`) and arming are in `app.js` |
 | [`web/protocol.test.mjs`](../web/protocol.test.mjs) / [`analysis.test.mjs`](../web/analysis.test.mjs) | Node test runner suites verifying byte-for-byte C/Python/JS parity |
 
 ## The chip database and code generation
 
 [`db/`](../db/README.md) is the single human-editable source of truth:
-**397 validated chips** (**217 resident**): `spi-nand` (2/2), `spi-nor`
+**453 validated chips** (**217 resident**): `spi-nand` (2/58), `spi-nor`
 (186/366), `i2c-eeprom` (13/13), `spi-eeprom` (16/16), flattened into the
 128-byte `active_profile_t` (schema v2) and 138-byte `PRF` push blob.
 
