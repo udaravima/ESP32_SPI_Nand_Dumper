@@ -102,6 +102,9 @@ node --test web/*.test.mjs # OpenFlash Studio protocol & analysis tests
 pio test -e native       # pure C logic, golden profile blobs, simulated chips
 ```
 
+`pytest` also runs the Studio browser tests (`tests/test_web_ui.py`) when Playwright
+and Google Chrome are installed, and skips them otherwise.
+
 GitHub Actions (`.github/workflows/ci.yml`) runs the same checks on every pull
 request, plus firmware builds for `esp32dev`, `esp32-s3-devkitc-1`, and
 `esp32-s3-supermini`, and verifies that `src/nand_profiles_generated.h`,

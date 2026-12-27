@@ -19,8 +19,8 @@ For installation and daily usage, see [README.md](README.md) and
 
 | Layer | Status | Evidence / Scope |
 |---|---|---|
-| **Host Python suite** | ✅ Passing | `python3 -m pytest -q` (186 tests: chip DB, tools, CPL exporter, `studio_server.py` bridge & security, Python↔JS parity) |
-| **OpenFlash Studio (`web/`)** | ✅ Passing | `node --test web/*.test.mjs` (21/21: protocol, analysis, partitions, pin-diag parser, `SerialClient` WebSerial + Bridge TCP/Serial + recovery) |
+| **Host Python suite** | ✅ Passing | `python3 -m pytest -q` (190 tests: chip DB, tools, CPL exporter, `studio_server.py` bridge & security, Python↔JS parity, range-dump healing), plus 29 browser tests in `tests/test_web_ui.py` that drive the Studio in Chrome against a simulated chip (skipped locally without Playwright or Chrome) |
+| **OpenFlash Studio (`web/`)** | ✅ Passing | `node --test web/*.test.mjs` (23/23: protocol, analysis, partitions, pin-diag parser, `SerialClient` WebSerial + Bridge TCP/Serial + recovery) |
 | **Native C Unity suite** | ✅ Passing | `pio test -e native` (10 suites: pure, profile, sim, nor, eeprom, mw, session, serprog, tools, `pin_diag`) |
 | **Firmware builds (3 targets)** | ✅ Passing | `esp32dev`, `esp32-s3-devkitc-1`, `esp32-s3-supermini` |
 | **ESP32-S3 Super Mini live USB-CDC** | ✅ Verified on silicon | Flashed `esp32-s3-supermini`; instant `NBIN` knock from `config_menu()` (`4 ms`), empty bus `0xFF`/`spi_sr=0xFF` (no phantom `RDSR 0x00`), Session v5 `'I'`/`'C'` (`6 ms`), `M→Q→V→S` (`824 ms`), repeat `NBIN` (`7 ms`) |
@@ -37,14 +37,16 @@ For installation and daily usage, see [README.md](README.md) and
 ## 4. Ordered Next Milestones
 
 1. **Carrier v2.1 silicon bring-up & real-chip benchmarks** — assemble Carrier v2.1 and run [docs/hardware-test-plan.md](docs/hardware-test-plan.md) stages 0–6 (bare `ESP32-S3 Super Mini` USB-CDC Session v5 is already verified on silicon; flash latest master to enable `[D]` pin self-test).
-2. **Cut `v4.0.0` stable release** — once physical silicon testing passes on real chips and Carrier v2.1 (Option 2 `tools/studio_server.py` is now complete!).
-3. **Begin v3.0 OpenLab Pro** — follow [docs/ROADMAP_V3_OPENLAB_PRO.md](docs/ROADMAP_V3_OPENLAB_PRO.md).
+2. **Bigger chip database and "Add chip" form** — approved design: [2026-12-27-chip-import-and-add-chip-design.md](docs/superpowers/specs/2026-12-27-chip-import-and-add-chip-design.md). Step 1 (importing 58 checked SPI NAND chips) comes first and needs no hardware to build.
+3. **Cut `v4.0.0` stable release** — once physical silicon testing passes on real chips and Carrier v2.1 (Option 2 `tools/studio_server.py` is now complete!).
+4. **Begin v3.0 OpenLab Pro** — follow [docs/ROADMAP_V3_OPENLAB_PRO.md](docs/ROADMAP_V3_OPENLAB_PRO.md).
 
 ## 5. Critical Gotchas & Invariants
 
 - **Linux missing `/dev/ttyACM0` on ESP32-S3 (`303a:1001`):** Some Linux setups include `blacklist cdc_acm` in `/etc/modprobe.d/*.conf`. Check with `grep -rn cdc_acm /etc/modprobe.d/` and load with `sudo modprobe cdc_acm`. Also verify `dialout` (Debian/Ubuntu) or `uucp` (Arch) group membership.
-- **First-boot `config_menu()` gate:** `setup()` blocks in `config_menu()` (`Select> `) until **`S`** is sent once over serial. Afterward `loop()` listens for `NBIN`, `SERP`, and `M`. Always close `pio device monitor` before opening `--serial` or WebSerial.
+- **`config_menu()` gate on every boot:** `setup()` blocks in `config_menu()` (`Select> `) after each power-up or reset until **`S`** is sent over serial. Saved WiFi settings are not used until then. A USB `NBIN` knock also leaves the menu, but without starting WiFi. Afterward `loop()` listens for `NBIN`, `SERP`, and `M`. Always close `pio device monitor` before opening `--serial` or WebSerial.
 - **Session v5 `'X'` and `E_BAD_RANGE`:** Multi-batch `'X'` rereads (> 64 pages) must re-knock `NBIN` per batch because `'G'`/`'R'`/`'X'` return to `loop()`. On `E_BAD_RANGE`, `serve_session()` stays in `NAND_SESS_MORE`, so the client must send `PEXIT00` (`packSessionClose()`) to return cleanly to `loop()`.
+- **Bare Super Mini shows a false rail fault:** without the carrier nothing drives the target-voltage pin (`GPIO4`), so the boot log reports `V_TGT` around 1 V as `FAULT` and the LED is red. It is not a real fault.
 - **Super Mini pinout difference:** `WP#/SIO2` is **`GPIO 8`** on `esp32-s3-supermini` (vs `GPIO 14` on `esp32-s3-devkitc-1`).
 - **Carrier v2.1 `3.3 V` battery dropout:** `D4` (`B5819W`) + `U1` (`AP2112K-3.3`) require `VBAT ≳ 3.8 V` for regulated `3.3 V` target output on battery alone; use USB-C when running a low cell.
 - **CI drift gate on `db/`:** Any edit to `db/` must regenerate and commit `src/nand_profiles_generated.h`, `test/test_profile/golden_blobs.h`, and `web/chips_catalog.json`.

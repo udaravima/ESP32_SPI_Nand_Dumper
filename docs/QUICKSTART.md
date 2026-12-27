@@ -67,8 +67,11 @@ pio device monitor -b 115200
 The menu prints the detected chip and settings. On a fresh board:
 
 - If you plan to use **WiFi**, set options `1` (SSID) and `2` (password).
-- Press **S** once to save settings to NVS and enter the serve loop.
-- Note the **IP address** (or use `esp-dumper.local`) if dumping over WiFi.
+- Press **S** to save the settings and start. The board remembers your WiFi name
+  and password, but it waits at this menu **after every power-up or reset**, so
+  WiFi only comes up once you press **S** again. USB dumps don't need this step.
+- Note the **IP address** (or use `esp-dumper.local`) if dumping over WiFi. If no
+  WiFi name is set, the board has no IP address and your router won't list it.
 - **Close the serial monitor** (`Ctrl+]`) before using USB-CDC CLI or
   OpenFlash Studio WebSerial — only one app can open the serial port at a time.
 

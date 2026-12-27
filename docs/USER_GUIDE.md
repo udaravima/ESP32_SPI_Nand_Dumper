@@ -378,7 +378,7 @@ Each raw page for the MT29F2G01 is **2176 bytes = 2048 main + 128 spare**:
 | Symptom | Fix |
 |---|---|
 | `/dev/ttyACM0` missing on ESP32-S3 (`303a:1001`) | Run `sudo modprobe cdc_acm`; check `grep -rn cdc_acm /etc/modprobe.d/` for `blacklist cdc_acm`. Verify `dialout`/`uucp` group membership. |
-| `--serial` or WebSerial port busy / no reply | Close `pio device monitor` first. On fresh boot, press **`S`** once to exit `config_menu()` (`Select> `) into the serve loop. |
+| `--serial` or WebSerial port busy / no reply | Close `pio device monitor` first, and any browser tab connected to the board. Only one program can use the port. The board answers USB tools straight from its start menu, so you don't need to press **`S`**. |
 | Verify retries > 0, mismatches | Run **`[K]`** auto-clock calibration, drop to 1 MHz, shorten wires, add a 100 nF cap, or repair across dumps with `verify_dump.py` / `binary_compare_fix.py`. |
 | Quad self-test failed | Already fell back to single x1; dump is valid. Check SIO2/SIO3 wiring (`GPIO 8` on Super Mini, `GPIO 14` on DevKitC). |
 | Dump shorter than expected | Check serial log for errors or power dips; heal missing/bad pages with `--fix-badpages` or OpenFlash Studio. |
@@ -386,4 +386,6 @@ Each raw page for the MT29F2G01 is **2176 bytes = 2048 main + 128 spare**:
 | Odd blocks repeat previous block's last page | Pre-fix MT29F2G01 dump; confirm with `tools/check_planes.py` and re-dump. |
 | `Detected: UNKNOWN` | Set geometry via menu `8`/`9`/`0`, push via `--chip`, or add to `db/chips/`. |
 | WiFi won't connect | Re-check SSID/password (menu `1`/`2`), or use USB-CDC (`--serial` / OpenFlash Studio). |
-| `dump.py` can't connect over WiFi | Confirm `--ip esp-dumper.local` (or serial-log IP) and same LAN/subnet. |
+| `dump.py` can't connect over WiFi | Press **`S`** in the serial menu first: the board remembers your WiFi settings but waits at the menu after every power-up or reset. Then confirm `--ip esp-dumper.local` (or serial-log IP) and same LAN/subnet. |
+| Board not in the router's device list, or no IP address | No WiFi name is set, or **`S`** has not been pressed since power-up. Set menu `1` and `2`, then press **`S`**. |
+| `V_TGT` FAULT and a red LED on a bare Super Mini | Expected without the carrier: nothing is connected to the voltage-sense pin, so the reading is meaningless. On a real carrier, unplug and check `SW1`, fuse `F1` and the chip's orientation. |
