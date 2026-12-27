@@ -7,11 +7,11 @@ For installation and daily usage, see [README.md](README.md) and
 
 ## 1. Current Baseline
 
-- **Latest pre-release tag:** `v4.0.0-rc.3` (10 release assets, SI-polished Carrier v2.1 Gerbers + all 3 firmware builds).
-- **Merged on `master` after `v4.0.0-rc.3`:**
+- **Latest pre-release tag:** `v4.0.0-rc.4` (all 3 firmware binaries, OpenFlash Studio v2.0 bundle, SI-polished Carrier v2.1 & Chip Hat v1.0 Gerbers + exact JLCPCB SMD/THT BOM & CPL exports, and `SHA256SUMS.txt`).
+- **Key features in `v4.0.0-rc.4`:**
   - `docs/ROADMAP_V3_OPENLAB_PRO.md` (PR #21) — v3.0 modular baseboard & pods spec (entry gate: `v4.0.0` stable).
   - `tools/export_jlcpcb_cpl.py` + `tests/test_jlcpcb_cpl.py` (PR #22) — exact JLCPCB CPL and Economic SMD PCBA BOM/CPL exports.
-  - **OpenFlash Studio (`web/`)** (PR #23) — zero-install, zero-CDN 6-tab static workbench supporting Chrome/Edge WebSerial (`NBIN` Session v5) and 100% offline `.bin` analysis, fed by `web/chips_catalog.json` (all 397 chips + 138-byte `PRF` blobs).
+  - **OpenFlash Studio v2.0 (`web/`) + Companion Bridge (`tools/studio_server.py`) + `[D]` Pin-Continuity Self-Test + Live S3 USB-CDC Fixes** (PRs #23–#26).
 - **Chip database (`db/`):** **397 validated chips** (**217 resident**): `spi-nand` 2/2, `spi-nor` 186/366, `i2c-eeprom` 13/13, `spi-eeprom` 16/16 (schema v2, 128-byte profile / 138-byte `PRF` push blob).
 - **Wire protocol:** **Session v5** (`I`/`P`/`A`/`G`/`R`/`X`/`C` + `NANDMP` v2 CRC32-framed pages) over both WiFi TCP and USB-CDC (`NBIN`/`NOK!`), plus read-only `flashrom` `serprog` (`SERP`).
 

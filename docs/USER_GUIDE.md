@@ -152,7 +152,7 @@ At boot, `setup()` prints the runtime capability report and opens the menu
 `RO/RW` interlock, battery voltage/`%`, OLED status, and buzzer state):
 
 ```
-  ESP32 SPI Flash Dumper v4.0.0-rc.3 — Config
+  ESP32 SPI Flash Dumper v4.0.0-rc.4 — Config
   Target rail: 3300 mV (3.3V) | Interlock: RO  ([V] power-cycle)
   Battery:     USB only | OLED: none | [Q] Buzzer: ON | [U] UART bridge
   Detected: spi-nand MT29F2G01ABAGD (0x2C 0x24 0x2C)
