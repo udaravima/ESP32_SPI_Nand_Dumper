@@ -204,7 +204,7 @@ python3 -m http.server --directory web 8000
 
 | Tab | What it does |
 |---|---|
-| **1. Identify & Chip DB** | Connects over WebSerial, runs `'I'`, searches all 454 chips in `web/chips_catalog.json` and shows how well each one is known (see [below](#how-far-to-trust-a-chip-entry)), stages/arms non-resident profiles (`'P'`/`'A'`), and shows interactive Carrier v2.1 / clip pinout SVGs. |
+| **1. Identify & Chip DB** | Connects over WebSerial, runs `'I'`, searches all 453 chips in `web/chips_catalog.json` and shows how well each one is known (see [below](#how-far-to-trust-a-chip-entry)), stages/arms non-resident profiles (`'P'`/`'A'`), and shows interactive Carrier v2.1 / clip pinout SVGs. |
 | **2. Dump & Heal** | Configures clock/ECC/mode/verify (`'C'`), runs full (`'G'`) or range (`'R'`) dumps with MB/s sparkline and live O(1) hover page-health heatmap, and heals bad pages (`'X'`). |
 | **3. Hex & OOB Inspector** | Virtualized Hex + ASCII + Main/OOB/BBM viewer scaling to 256 MiB, byte decoder, pattern search, and browser-side ECC/OOB stripper. |
 | **4. Verify, Diff & Repair** | Per-page CRC audit, 2-plane aliasing gauge, multi-dump diff, and majority-vote repair. |
@@ -221,6 +221,7 @@ chip list says where each entry comes from:
 | **Confirmed by a dump** | Someone read a real chip with this entry and the result was right. |
 | **Listed by N projects** | N open projects describe the chip this way. They may have copied from each other, so check your first dump: does the Firmware Triage tab find what you expect? |
 | **From its datasheet** | Typed in by hand from the maker's document. |
+| **My chip** | You added it in this browser. See the next section. |
 | **Held back** | Known, but not usable yet. The reason is next to it. The board never receives these. |
 
 For a **1.8 V chip**, *Stage & arm* stays off until you tick that it is wired through a
@@ -228,6 +229,42 @@ level shifter. If it is wired straight to the ESP32, disconnect it at once: read
 has already powered it with 3.3 V.
 
 For a chip marked **raw dumps only**, the *On-die ECC* box is switched off and locked.
+
+### Adding a chip that is not in the list
+
+This works for SPI NAND chips. Have the datasheet open, then use one of these:
+
+- **Add this chip** next to *Match in catalog*, when the board reads an ID that nobody
+  knows. The ID is filled in. If the chip describes itself (ONFI), **Read layout from
+  chip** fills in the sizes too.
+- **Inspect**, then **Complete this entry**, on a held-back chip. The values that every
+  source agrees on are filled in. Chips that need new firmware don't have this button.
+- **Add chip** above the list, to type everything in.
+
+What to look for in the datasheet:
+
+| Field | Where to look |
+|---|---|
+| ID bytes | The "Read ID" table: maker, then device. Add the third byte only if the table has one. |
+| Data and spare bytes | Printed as "2048 + 64 bytes per page". Enter 2048 and 64, **not** 2112. |
+| Pages per block, blocks | The "memory organization" section. The form shows the total size as you type; it must match the size on the first page. |
+| Dies | Search for "die select", "stacked" or "LUN". Chips with more than one die are **not supported**: the board can only read the first one. |
+| Planes | Search for "plane". With two planes the wrong number gives a dump that looks fine but has wrong data in every second block. |
+| Supply voltage | "VCC". If you choose *Not sure*, the chip is saved but can't be armed. |
+| ECC status | Leave it at *Not sure* unless you find the same bits in the status register table. Then the chip can only be dumped raw, which is always safe. |
+
+**Save & arm** sends the chip to the board, which refuses it if the ID doesn't match the
+chip in the socket. A 1.8 V chip asks about the wiring first. To change or remove a chip,
+open **Inspect** and choose **Edit** or **Delete**. The board keeps the copy it was given:
+after changing an armed chip, arm it again. Until then the Studio refuses to read.
+
+Your chips are kept **in this browser only, at this address**: another browser, or another
+port, has its own list. **Download my chips** saves them as `my-chips.yml`, and **Load
+chip file** reads such a file back. To use them with `dump.py`, copy the file into
+`db/chips/`; every chip then needs a datasheet link and a known voltage.
+
+There is no button to share a chip with others yet. Until there is, open a pull request
+(see `CONTRIBUTING.md`).
 
 ## ECC: raw vs corrected
 
@@ -413,8 +450,8 @@ Each raw page for the MT29F2G01 is **2176 bytes = 2048 main + 128 spare**:
 | Dump shorter than expected | Check serial log for errors or power dips; heal missing/bad pages with `--fix-badpages` or OpenFlash Studio. |
 | Carrier v2.1 `3.3 V` drops on battery only | `D4` Schottky drop + `U1` LDO dropout require `VBAT ≳ 3.8 V` for regulated `3.3 V`; plug in USB-C on a low cell. |
 | Odd blocks repeat previous block's last page | Pre-fix MT29F2G01 dump; confirm with `tools/check_planes.py` and re-dump. |
-| Chip is listed as **Held back** | The entry can't be used yet; the reason is in the table and under **Inspect**. If you have the datasheet, write the chip in its own `db/chips/` file (see `CONTRIBUTING.md`), unless the reason is a missing start-up step or more than one die: those need new firmware. |
-| `Detected: UNKNOWN` | Set geometry via menu `8`/`9`/`0`, push via `--chip`, or add to `db/chips/`. |
+| Chip is listed as **Held back** | The entry can't be used yet; the reason is in the table and under **Inspect**. If you have the datasheet, choose **Complete this entry** there. The button is missing when the chip needs new firmware (for example a start-up step, or more than one die). |
+| `Detected: UNKNOWN` | In the Studio, press **Match in catalog**, then **Add this chip**. Without the Studio: set geometry via menu `8`/`9`/`0`, push via `--chip`, or add to `db/chips/`. |
 | WiFi won't connect | Re-check SSID/password (menu `1`/`2`), or use USB-CDC (`--serial` / OpenFlash Studio). |
 | `dump.py` can't connect over WiFi | Press **`S`** in the serial menu first: the board remembers your WiFi settings but waits at the menu after every power-up or reset. Then confirm `--ip esp-dumper.local` (or serial-log IP) and same LAN/subnet. |
 | Board not in the router's device list, or no IP address | No WiFi name is set, or **`S`** has not been pressed since power-up. Set menu `1` and `2`, then press **`S`**. |

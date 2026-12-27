@@ -24,6 +24,9 @@ describe it the same way) and `confirmed` (a short note about a real dump). Agre
 not proof, because those projects may have copied from each other. If you dump a chip that
 is not confirmed and the result is good, please add the `confirmed` note.
 
+`vcc_mv: null` means "not known". The Studio writes it for a chip saved as *Not sure*, and
+the Python tools refuse such a chip instead of assuming 3.3 V.
+
 The profile `nand-raw` is for chips whose ECC status bits we can't read reliably: they can
 only be dumped with ECC off, and `dump.py` and the Studio enforce that.
 
@@ -33,7 +36,7 @@ EEPROMs `docs/superpowers/specs/2026-10-05-eeprom-design.md`.
 
 **Status: stage 3.** The firmware builds from this DB: every chip tagged
 `resident: true` is flattened by `tools/gen_profiles.py` into
-`src/nand_profiles_generated.h` on each build, and all 454 validated chips
+`src/nand_profiles_generated.h` on each build, and all 453 validated chips
 (plus their exact 138-byte `PRF` push blobs) are exported to
 `web/chips_catalog.json` by `tools/gen_web_catalog.py`. The device reads its
 opcodes, ECC decode, quad-enable bit and bad-block marker from that profile. A

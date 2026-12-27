@@ -348,6 +348,7 @@ def range_peek(page):
 
 
 def test_armed_profile_is_forgotten_when_another_chip_connects(page, chip):
+    chip.swap("DS35Q1GA", STATE_UNKNOWN)
     connect(page, chip)
     arm(page, "DS35Q1GA")
     expect(page.locator("#chip-name")).to_have_text("DS35Q1GA")
@@ -567,6 +568,7 @@ def test_low_voltage_confirmation_is_asked_again_for_the_next_chip(page, chip):
 
 def test_raw_only_chip_is_dumped_with_ecc_off_even_if_the_board_had_it_on(page, chip):
     chip.ecc = True
+    chip.swap("GD5F1GQ4UExxH", STATE_UNKNOWN)
     connect(page, chip)
     page.click("#tab-dump")
     expect(page.locator("#cfg-ecc")).to_be_checked()
@@ -580,6 +582,7 @@ def test_raw_only_chip_is_dumped_with_ecc_off_even_if_the_board_had_it_on(page, 
 
 
 def test_ecc_can_be_chosen_again_after_a_raw_only_chip(page, chip):
+    chip.swap("GD5F1GQ4UExxH", STATE_UNKNOWN)
     connect(page, chip)
     arm(page, "GD5F1GQ4UExxH")
     page.click("#btn-connect")  # disconnect

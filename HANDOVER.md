@@ -12,15 +12,15 @@ For installation and daily usage, see [README.md](README.md) and
   - `docs/ROADMAP_V3_OPENLAB_PRO.md` (PR #21) — v3.0 modular baseboard & pods spec (entry gate: `v4.0.0` stable).
   - `tools/export_jlcpcb_cpl.py` + `tests/test_jlcpcb_cpl.py` (PR #22) — exact JLCPCB CPL and Economic SMD PCBA BOM/CPL exports.
   - **OpenFlash Studio v2.0 (`web/`) + Companion Bridge (`tools/studio_server.py`) + `[D]` Pin-Continuity Self-Test + Live S3 USB-CDC Fixes** (PRs #23–#26).
-- **Chip database (`db/`):** **454 validated chips** (**217 resident**): `spi-nand` 2/59 (57 imported by `tools/import_spinand.py`, none confirmed by a real dump yet; 192 more are held back with a reason in `db/review/spi-nand.yml`), `spi-nor` 186/366, `i2c-eeprom` 13/13, `spi-eeprom` 16/16 (schema v2, 128-byte profile / 138-byte `PRF` push blob).
+- **Chip database (`db/`):** **453 validated chips** (**217 resident**): `spi-nand` 2/58 (56 imported by `tools/import_spinand.py`, none confirmed by a real dump yet; 193 more are held back with a reason in `db/review/spi-nand.yml`), `spi-nor` 186/366, `i2c-eeprom` 13/13, `spi-eeprom` 16/16 (schema v2, 128-byte profile / 138-byte `PRF` push blob).
 - **Wire protocol:** **Session v5** (`I`/`P`/`A`/`G`/`R`/`X`/`C` + `NANDMP` v2 CRC32-framed pages) over both WiFi TCP and USB-CDC (`NBIN`/`NOK!`), plus read-only `flashrom` `serprog` (`SERP`).
 
 ## 2. Verification Matrix
 
 | Layer | Status | Evidence / Scope |
 |---|---|---|
-| **Host Python suite** | ✅ Passing | `python3 -m pytest -q` (244 tests: chip DB, SPI NAND import rules, `dump.py` guards, tools, CPL exporter, `studio_server.py` bridge & security, Python↔JS parity, range-dump healing), plus 42 browser tests in `tests/test_web_ui.py` that drive the Studio in Chrome against a simulated chip (skipped locally without Playwright or Chrome) |
-| **OpenFlash Studio (`web/`)** | ✅ Passing | `node --test web/*.test.mjs` (23/23: protocol, analysis, partitions, pin-diag parser, `SerialClient` WebSerial + Bridge TCP/Serial + recovery) |
+| **Host Python suite** | ✅ Passing | `python3 -m pytest -q` (254 tests: chip DB, SPI NAND import rules, `dump.py` guards, tools, CPL exporter, `studio_server.py` bridge & security, Python↔JS parity, range-dump healing), plus 69 browser tests in `tests/test_web_ui.py` that drive the Studio in Chrome against a simulated chip (skipped locally without Playwright or Chrome) |
+| **OpenFlash Studio (`web/`)** | ✅ Passing | `node --test web/*.test.mjs` (35/35: own-chip profiles and files, protocol, analysis, partitions, pin-diag parser, `SerialClient` WebSerial + Bridge TCP/Serial + recovery) |
 | **Native C Unity suite** | ✅ Passing | `pio test -e native` (10 suites: pure, profile, sim, nor, eeprom, mw, session, serprog, tools, `pin_diag`) |
 | **Firmware builds (3 targets)** | ✅ Passing | `esp32dev`, `esp32-s3-devkitc-1`, `esp32-s3-supermini` |
 | **ESP32-S3 Super Mini live USB-CDC** | ✅ Verified on silicon | Flashed `esp32-s3-supermini`; instant `NBIN` knock from `config_menu()` (`4 ms`), empty bus `0xFF`/`spi_sr=0xFF` (no phantom `RDSR 0x00`), Session v5 `'I'`/`'C'` (`6 ms`), `M→Q→V→S` (`824 ms`), repeat `NBIN` (`7 ms`) |
@@ -37,7 +37,7 @@ For installation and daily usage, see [README.md](README.md) and
 ## 4. Ordered Next Milestones
 
 1. **Carrier v2.1 silicon bring-up & real-chip benchmarks** — assemble Carrier v2.1 and run [docs/hardware-test-plan.md](docs/hardware-test-plan.md) stages 0–6 (bare `ESP32-S3 Super Mini` USB-CDC Session v5 is already verified on silicon; flash latest master to enable `[D]` pin self-test).
-2. **Bigger chip database and "Add chip" form** — approved design: [2026-12-27-chip-import-and-add-chip-design.md](docs/superpowers/specs/2026-12-27-chip-import-and-add-chip-design.md). Step 1 (import, evidence labels, 1.8 V and raw-only guards) is built. Next is step 2, the "Add chip" form in the Studio; until then a chip that is not in the list still needs a YAML file. Step 4 (a firmware start-up step) unlocks the common Winbond W25N parts, which are held back today.
+2. **Bigger chip database and "Add chip" form** — approved design: [2026-12-27-chip-import-and-add-chip-design.md](docs/superpowers/specs/2026-12-27-chip-import-and-add-chip-design.md). Steps 1 (import, evidence labels, 1.8 V and raw-only guards) and 2 (the "Add chip" form, with download and load) are built. Next is step 3, a button to share a chip as a GitHub issue; until then sharing needs a pull request. Step 4 (a firmware start-up step) unlocks the common Winbond W25N parts, which are held back today.
 3. **Cut `v4.0.0` stable release** — once physical silicon testing passes on real chips and Carrier v2.1 (Option 2 `tools/studio_server.py` is now complete!).
 4. **Begin v3.0 OpenLab Pro** — follow [docs/ROADMAP_V3_OPENLAB_PRO.md](docs/ROADMAP_V3_OPENLAB_PRO.md).
 

@@ -14,19 +14,22 @@ import threading
 import zlib
 
 import dump
+from tools import chipdb
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 CATALOG = {c["name"]: c for c in
            json.loads((REPO / "web" / "chips_catalog.json").read_text())["chips"]}
 STATE_RESIDENT, STATE_UNKNOWN, STATE_PUSHED = 0, 1, 3
+# What the firmware uses for a chip it cannot identify: the sizes from its menu.
+MANUAL = {"name": "MANUAL", "page_size": 2176, "spare_size": 128, "pages_per_block": 64}
 
 
 def _crc(data: bytes) -> bytes:
     return struct.pack("<I", zlib.crc32(data) & 0xFFFFFFFF)
 
 
-def _nrsp(cmd: str, payload: bytes = b"") -> bytes:
-    head = b"NRSP" + struct.pack("<BBH", ord(cmd), 0, len(payload)) + payload
+def _nrsp(cmd: str, payload: bytes = b"", status: int = 0) -> bytes:
+    head = b"NRSP" + struct.pack("<BBH", ord(cmd), status, len(payload)) + payload
     return head + _crc(head)
 
 
@@ -47,12 +50,13 @@ class FakeChip:
     def swap(self, name: str, state: int = STATE_RESIDENT) -> None:
         """Fit a different chip and power-cycle the board (forgets any armed profile)."""
         self.fitted = CATALOG[name]
-        self.active, self.state = self.fitted, state
+        self.active, self.state = self.fitted if state != STATE_UNKNOWN else MANUAL, state
 
-    def fit_unlisted(self, ident: list[int]) -> None:
-        """Fit a chip the board does not know and the catalog cannot use."""
-        self.swap("MT29F2G01ABAGD", STATE_UNKNOWN)
-        self.fitted = {**self.fitted, "id": ident}
+    def fit_unlisted(self, ident: list[int], onfi: dict | None = None) -> None:
+        """Fit a chip nobody knows. With `onfi` (name and sizes) it describes itself:
+        the firmware then uses that layout, but still reports the chip as unknown."""
+        self.fitted = {"id": ident}
+        self.active, self.state = onfi or MANUAL, STATE_UNKNOWN
 
     def close(self) -> None:
         self._srv.close()
@@ -115,13 +119,17 @@ class FakeChip:
                 dump.CFG_FMT, self.clock_hz, dump.CFG_FLAG_VERIFY | self.ecc, 5, 4, 0, 0)))
         elif cmd == "P":
             blob = rx(138)
-            self._pushed = next(c for c in CATALOG.values() if c["blob_hex"] == blob.hex())
-            p = self._pushed
+            p = chipdb.unpack_blob(blob)
+            want = [p["id_mfr"], p["id_dev"], p["id_dev2"]]
+            n = 3 if p["id_flags"] & chipdb.ID_FLAG_HAS_DEV2 else 2
+            matches = want[:n] == list(ident[:n])
+            self._pushed = p if matches else None
             conn.sendall(_nrsp("P", struct.pack(
                 dump.ECHO_V2_FMT, p["name"].encode(), p["page_size"], p["spare_size"],
                 p["pages_per_block"], p["total_blocks"], p["planes"],
-                bytes([*p["id"], p["id_flags"]]), ident,
-                struct.unpack("<I", blob[-4:])[0], 0)))
+                bytes([*want, p["id_flags"]]), ident,
+                struct.unpack("<I", blob[-4:])[0], 0),
+                0 if matches else dump.PRF_ERRORS.index("E_ID_MISMATCH")))
         elif cmd == "A":
             rx(4)
             self.active, self.state = self._pushed, STATE_PUSHED

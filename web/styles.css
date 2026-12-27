@@ -501,7 +501,9 @@ button.btn-sm {
   font-size: 0.82rem;
   color: var(--muted);
 }
-.field input, .field select { color: var(--text); }
+.field input, .field select { color: var(--text); min-width: 0; }
+.field-error { margin: 0; color: var(--bad); font-size: 0.78rem; }
+.field [aria-invalid="true"] { border-color: var(--bad); }
 
 .field-compact {
   display: inline-flex;
@@ -1098,7 +1100,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 }
 
 @media (max-width: 640px) {
-  .form-grid { grid-template-columns: 1fr; }
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
   .uart-send-row { grid-template-columns: 1fr max-content; }
   .progress-wrap { grid-template-columns: 1fr max-content; }
 }

@@ -91,6 +91,10 @@ REASONS = {
     "NO_VOLTAGE": "its supply voltage is unknown",
     "VOLTAGE": "the sources disagree on its supply voltage",
 }
+# The voltage lists are matched by ID, and here they know a different part under it:
+# minipro's C9 51 is HYF1GQ4I (1.8 V), while the projects mean HYF1GQ4U, and this
+# maker's other U parts run at 3.3 V. Nobody states the voltage of the U part.
+OTHER_PARTS_VOLTAGE = {(0xC9, 0x51)}
 MFR_WINBOND = 0xEF              # Linux sets the buffer-read bit on every Winbond part
 
 Rec = collections.namedtuple("Rec", "src name mfr dev dev2 page spare ppb blocks planes dies "
@@ -289,7 +293,7 @@ def _held_reason(key, members, groups, checks):
         ("STARTUP", key[0] == MFR_WINBOND or "HAS_CR_FEAT_BIT" in flags),
         ("TWO_PLANES", r.planes > 1),
         ("NO_VOLTAGE", not volts),
-        ("VOLTAGE", len(volts) > 1),
+        ("VOLTAGE", len(volts) > 1 or key[:2] in OTHER_PARTS_VOLTAGE),
     )
     return next((REASONS[name] for name, broken in rules if broken), None)
 

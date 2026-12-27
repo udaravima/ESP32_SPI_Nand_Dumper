@@ -61,6 +61,12 @@ Have a v3 `chips.yml` with your own chips? Convert it once:
 `python3 tools/chips_yml_to_db.py chips.yml --profile micron`, then fill in each
 new file's `datasheet`.
 
+## Adding a SPI NAND chip from the Studio
+
+The **Add chip** form checks the values while you type and builds the entry for you. Add a
+datasheet link, choose **Download my chips**, and copy the chip from `my-chips.yml` into
+its own file under `db/chips/`. Then continue with step 4 under [Steps](#steps).
+
 ## Refreshing the imported SPI NAND chips
 
 `db/chips/spi-nand/imported-*.yml` and `db/review/spi-nand.yml` are generated: do not edit

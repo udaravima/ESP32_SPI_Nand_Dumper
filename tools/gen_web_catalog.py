@@ -15,6 +15,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 import chipdb  # noqa: E402
+import import_spinand  # noqa: E402
 
 DEFAULT_OUT = os.path.join(chipdb.REPO, "web", "chips_catalog.json")
 
@@ -68,6 +69,56 @@ def _entry(flat):
     }
 
 
+GEOMETRY = ("page_size", "spare_size", "pages_per_block", "total_blocks", "planes")
+# Held back for something only new firmware can change, so typing in a layout won't help.
+NOT_COMPLETABLE = {import_spinand.REASONS[k] for k in ("STARTUP", "STACKED", "DIRECT_ID", "NO_RAW")}
+# The fields of a push blob that differ from chip to chip; the Studio fills them in.
+CHIP_FIELDS = ("name", "id_mfr", "id_dev", "id_dev2", "id_flags", *GEOMETRY, "vcc_mv")
+BLOB_HEADER = 6                 # magic, schema version, length: see chipdb.pack_blob
+SEVERITY_WORDS = {chipdb.OK: "clean", chipdb.CORR: "fixed",
+                  chipdb.CORR_REFRESH: "fixed at the limit", chipdb.UNCOR: "lost"}
+
+
+def _agreed(chip):
+    """The layout values that nobody disputes, to start a person off in the Add chip form."""
+    if chip["reason"] == import_spinand.REASONS["VETO"]:
+        return {}
+    claims = list(chip["claims"].values())
+    return {k: claims[0][k] for k in GEOMETRY if len({c[k] for c in claims}) == 1}
+
+
+def _rule_text(scheme):
+    """An ECC status scheme in words, e.g. "status bits 4-6: 0 clean, 1-6 fixed, 7 lost"."""
+    shift, mask, values = chipdb.SCHEMES[scheme]
+    if not values:
+        return "Not sure (raw dumps only)"
+    runs = []
+    for value, severity in sorted(values.items()):
+        if runs and runs[-1][2] == severity and runs[-1][1] == value - 1:
+            runs[-1][1] = value
+        else:
+            runs.append([value, value, severity])
+    words = [f"{a if a == b else f'{a}-{b}'} {SEVERITY_WORDS[sev]}" for a, b, sev in runs]
+    return f"status bits {shift}-{shift + mask.bit_length() - 1}: {', '.join(words)}"
+
+
+def _nand_templates(db):
+    """One ready-made catalog entry per SPI NAND vendor rule, for the Add chip form.
+
+    The Studio copies one and fills in CHIP_FIELDS, so the vendor logic stays here."""
+    templates = {}
+    for profile, body in sorted(db["profiles"].items()):
+        if "oob_layout" not in body:
+            continue
+        # Any layout does: every field that depends on it is replaced.
+        chip = {"family": "spi-nand", "profile": profile, "id": {"mfr": 0, "dev": 0},
+                "geometry": dict(zip(GEOMETRY, (4352, 256, 64, 1024, 1))), "source": "template"}
+        flat = chipdb.flatten({**db, "chips": {"template": chip}}, "template")
+        chipdb.check_flat(flat)
+        templates[profile] = {"rule": _rule_text(flat["ecc_scheme"]), **_entry(flat)}
+    return templates
+
+
 def _held_back_entry(chip):
     """A chip we know about but cannot vouch for: no blob, so nothing can arm it."""
     return {
@@ -76,6 +127,8 @@ def _held_back_entry(chip):
         "reason": chip["reason"],
         "aliases": list(chip.get("aliases") or []),
         "claims": chip["claims"],
+        "agreed": _agreed(chip),
+        "completable": chip["reason"] not in NOT_COMPLETABLE,
     }
 
 
@@ -88,6 +141,8 @@ def render_catalog(db):
     flats, _ = chipdb.validate_db(db)
     ordered = sorted(flats.values(), key=lambda f: (f["family_code"], f["name"].upper(), f["name"]))
     chips = [_entry(f) for f in ordered]
+    fields = {name: [BLOB_HEADER + off, size] for name, off, size in chipdb.field_offsets()
+              if name in CHIP_FIELDS}
     lines = [
         "{",
         f'  "schema_ver": {chipdb.SCHEMA_VER},',
@@ -98,7 +153,12 @@ def render_catalog(db):
         "  ],",
         '  "held_back": [',
         *_json_lines(_held_back_entry(c) for c in chipdb.load_held_back()),
-        "  ]",
+        "  ],",
+        f'  "blob_fields": {json.dumps(fields)},',
+        '  "nand_templates": {',
+        ",\n".join(f'    "{name}": {json.dumps(t, separators=(",", ":"))}'
+                   for name, t in _nand_templates(db).items()),
+        "  }",
         "}",
     ]
     return "\n".join(lines) + "\n"
@@ -109,7 +169,7 @@ def generate(out_path=DEFAULT_OUT, db_root=chipdb.DB_DIR):
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
-    count = text.count('"blob_hex":')
+    count = json.loads(text)["count"]
     print(f"[gen_web_catalog] wrote {out_path} ({count} chips, {len(text):,} bytes)")
 
 

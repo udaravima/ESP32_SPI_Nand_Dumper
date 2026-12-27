@@ -62,7 +62,7 @@ Measured on 2026-12-27 from source checkouts. The numbers are entries, not disti
   file and commit. This is what the flashrom import already does.
 - minipro's list is generated from the programmer vendor's own software. It never counts
   as one of the projects that list a chip, and its table is not copied. It can veto a
-  layout, and it answers one question per chip: 3.3 V or 1.8 V. For 29 of the 58
+  layout, and it answers one question per chip: 3.3 V or 1.8 V. For 28 of the 57
   importable chips it is the only voltage source (IMSProg confirms 28 and is alone for 1).
 - These projects may have copied from each other. Agreement therefore means "listed the
   same way by N projects". It is **not** proof, and the wording on screen must say so.
@@ -93,7 +93,7 @@ Result on today's data, out of 251 distinct chips (each counted once, first reas
 
 | Count | Outcome |
 |---:|---|
-| **58** | pass: 33 at 3.3 V, 25 at 1.8 V, 11 manufacturer IDs |
+| **57** | pass: 33 at 3.3 V, 24 at 1.8 V, 11 manufacturer IDs |
 | 84 | listed by only one open project |
 | 44 | voltage unknown |
 | 20 | stacked chip (more than one die) |
@@ -104,10 +104,10 @@ Result on today's data, out of 251 distinct chips (each counted once, first reas
 | 4 | two planes (below) |
 | 2 | Micron: needs a start-up step (below) |
 | 1 | ECC cannot be switched off |
-| 1 | voltage sources disagree |
+| 2 | voltage sources disagree, or describe another part with the same ID |
 
-One of the 58 (DS35Q1GA) is already in the database. With MT29F2G01ABAGD, which stays as
-a hand-written entry, the database goes from **2 to 59 SPI NAND chips**. The rest are not
+One of the 57 (DS35Q1GA) is already in the database. With MT29F2G01ABAGD, which stays as
+a hand-written entry, the database goes from **2 to 58 SPI NAND chips**. The rest are not
 dropped: see "held back" in section 7.
 
 ### Two traps that would give a wrong dump without an error
@@ -123,7 +123,7 @@ dropped: see "held back" in section 7.
 
 ### ECC status
 
-A dump with ECC off (the default) never looks at the ECC status, so all 58 can be
+A dump with ECC off (the default) never looks at the ECC status, so all 57 can be
 dumped raw. With ECC on, the board must know what the chip's status bits mean, and this
 is a trap: with bits `SR[5:4]`, the value `3` means "errors fixed" on GigaDevice,
 Toshiba and newer Winbond parts, but "data lost" on Winbond `JW` parts.
@@ -132,7 +132,7 @@ Toshiba and newer Winbond parts, but "data lost" on Winbond `JW` parts.
   schemes. A function that is not in the table is never guessed.
 - One new scheme is needed, `generic2_max` (0 clean, 1 fixed, 2 lost, 3 fixed at the
   limit). Schemes are data inside the profile, so this needs no firmware change.
-- 49 of the 58 get a real rule this way. The other 9 are **raw only**: their profile
+- 49 of the 57 get a real rule this way. The other 8 are **raw only**: their profile
   marks every status as uncorrectable, so ECC-on can never report a false clean read.
   The Studio disables the ECC switch for them and says why, and `dump.py --ecc on`
   refuses with the same reason.
@@ -144,7 +144,7 @@ Toshiba and newer Winbond parts, but "data lost" on Winbond `JW` parts.
 - Free and ECC regions of the spare area: left empty, because the sources express them
   as code. Raw dumps and "firmware only" carving do not need them.
 - Single-line reads, `resident: false`. The firmware image stays the same size and
-  nobody has to reflash for these 58 chips.
+  nobody has to reflash for these 57 chips.
 
 ## 7. Files and tools
 
@@ -202,6 +202,18 @@ with the ID filled in, or from a held-back chip with the undisputed values fille
   sent until the person presses GitHub's own submit button. It needs a GitHub account.
   A maintainer copies the YAML into `db/chips/` and runs the existing tools.
 
+Decided while building step 2:
+
+- The form asks for data and spare bytes separately, as datasheets print them. The database
+  stores their sum, and typing that sum as the page size would shift every page.
+- Planes have no default either: a wrong number gives a bad dump without an error.
+- A held-back chip that needs new firmware (start-up step, more than one die, another ID
+  method, ECC that stays on) cannot be completed by hand. If a cross-check contradicted the
+  layout, the sizes stay empty.
+- "Not sure" about the voltage is saved as `vcc_mv: null`, which the Python tools refuse.
+- If the catalog later gets a chip with the same name, your own chip cannot be armed until
+  you rename it.
+
 **How the browser builds a profile:** it takes the Python-made template for the chosen
 vendor rules, fills in name, ID, sizes, planes and voltage, and recalculates the CRC. It
 does not repeat the vendor logic in JavaScript. The board still runs all its own checks
@@ -230,15 +242,14 @@ so we assume they power up in normal mode. Both need a real chip to settle.
 
 1. **Import (built, 2026-12-27):** tool, profiles, held-back list, catalog, evidence labels, ECC and voltage
    guards. Useful alone, in both the Studio and `dump.py`.
-2. **Add chip:** form, saving, arming, download and load.
+2. **Add chip (built, 2026-12-27):** form, saving, arming, download and load.
 3. **Share:** issue link and a `.github` issue template.
 4. **Start-up step (firmware):** two unused bytes in the profile become "bits to set" and
    "bits to clear" in register `B0h`. Current firmware requires those bytes to be zero, so
    an old board refuses such a profile instead of making a bad dump. Releases the 8 Winbond
    and 2 Micron chips. It can be built and simulated now; proof needs a real chip.
 
-Until step 2 ships, a chip that is not in the import still needs the YAML route. Until
-step 3 ships, sharing still needs a pull request. Until step 4 ships, the common Winbond
+Until step 3 ships, sharing still needs a pull request. Until step 4 ships, the common Winbond
 W25N parts can be found in the list but not used.
 
 ## 11. Separate project: use the ESP32 on its own
@@ -260,7 +271,7 @@ It gets its own design, after step 1 here at the earliest. All of it can be test
 - Two open projects must list a chip. Accepting one would release up to 84 more chips with
   less backing; some of them would still fail another rule.
 - One source is enough for a chip's voltage (usually minipro). Requiring two would hold back
-  30 of the 58.
+  29 of the 57.
 - 1.8 V chips are included, with a warning, rather than hidden.
 - Shared chips wait for review rather than being published straight away.
 - Your own chips are stored per browser, not on the board.

@@ -223,3 +223,12 @@ def test_name_already_in_the_database_is_not_reused(src):
     recs, checks = imp.read_sources(src.chip().write())
     accepted, _ = imp.sort_chips(recs, checks, set(), taken={"GOOD1G"})
     assert [c["name"] for c in accepted] == ["GOOD1G-51"]
+
+
+def test_a_voltage_taken_from_another_part_with_the_same_id_is_not_trusted():
+    """minipro knows C9 51 only as HYF1GQ4I (1.8 V); the projects mean HYF1GQ4U."""
+    held = {tuple(c["id"][:2]): c for c in imp.chipdb.load_held_back()}
+    assert held[(0xC9, 0x51)]["reason"] == imp.REASONS["VOLTAGE"]
+    usable = [c for c in imp.chipdb.load_db()["chips"].values()
+              if c["family"] == "spi-nand" and (c["id"]["mfr"], c["id"]["dev"]) == (0xC9, 0x51)]
+    assert usable == []

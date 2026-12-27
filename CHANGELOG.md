@@ -29,12 +29,19 @@ follow [Semantic Versioning](https://semver.org/).
 - Clean `dump.py` dumps are shown as CRC-verified instead of "unverified".
 
 ### Added
-- **57 more SPI NAND chips, imported from other open projects** (`tools/import_spinand.py`).
+- **"Add chip" form in OpenFlash Studio** for SPI NAND chips that are not in the list. It
+  starts from the ID the board read, from a held-back chip, or empty. It explains mistakes
+  next to the field, shows the capacity while you type, and can read the layout from a chip
+  that describes itself (ONFI). Your chips can be edited, deleted, downloaded as a
+  `db/chips/` file and loaded again. They are stored in the browser. After an armed chip is
+  changed, the Studio refuses to read until it is armed again.
+- `vcc_mv: null` in a chip file means "not known"; `tools/chipdb.py` refuses it.
+- **56 more SPI NAND chips, imported from other open projects** (`tools/import_spinand.py`).
   A chip is only taken when at least two of Linux, ufprog and xfel describe it the same way
   and nothing about it needs a step the firmware lacks. None is confirmed by a real dump
-  yet. 25 of them run at 1.8 V and 9 can only be dumped raw. No reflash needed.
+  yet. 24 of them run at 1.8 V and 8 can only be dumped raw. No reflash needed.
 - **OpenFlash Studio shows how well each chip is known**: confirmed by a dump, listed by N
-  projects, or from its datasheet. 192 more SPI NAND chips can be found but are held back,
+  projects, or from its datasheet. 193 more SPI NAND chips can be found but are held back,
   each with its reason, including the common Winbond W25N parts (they need a firmware change).
 - **1.8 V chips need a confirmation before they are armed**, in the Studio and in `dump.py`.
   Scripts must now pass `--allow-low-voltage` for them. This also applies to the 100 SPI NOR

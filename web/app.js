@@ -19,6 +19,8 @@ import {
   repairDumps,
   stripEccOob,
 } from "./analysis.js";
+import { createChipForm } from "./chip_form.js";
+import { catalogEntry, checkChip, parseYaml, toYaml } from "./custom_chip.js";
 import { createHexView, formatOffset } from "./hexview.js";
 import { renderPinoutDiagram } from "./pinout.js";
 import { SerialClient } from "./serial_client.js";
@@ -49,14 +51,19 @@ function appendDeviceLog({ ts, level, text }) {
 }
 
 const state = {
-  catalog: [],
+  official: [], // the chips that come with the Studio
+  myChips: [], // the ones added in this browser, as in custom_chip.js
+  catalog: [], // both, as catalog entries
   heldBack: [],
+  nandTemplates: {},
+  blobFields: {},
   info: null,
   cfg: null,
   telemetry: {},
   railHistory: [], // [{ vtgtMv, vbatMv }]
   pinDiag: null,
   deviceProfile: null, // catalog entry of the chip the connected board reports
+  armed: null, // { name, blob_hex } last armed, only when the browser would not store it
   activeProfile: null, // catalog entry used to read the loaded dump (its own chip, or picked offline)
   explicitProfileOverride: false,
   // { name, data, geom, startPage, startPageKnown, captured, crcVerified, badPages, badPageSet,
@@ -565,6 +572,7 @@ function updateConnectionUi() {
   $("btn-range").disabled = binDis;
   $("btn-heal").disabled = binDis || !hasBad;
   $("btn-dlg-stage-arm").disabled = binDis || !dialogChipIsReady();
+  if (chipForm) chipForm.setBoardReady(!binDis);
   $("btn-uart-enter").disabled = menuDis;
   $("btn-uart-exit").disabled = !connected || !uart;
   $("uart-input").disabled = !uart;
@@ -719,7 +727,8 @@ function updateChipSummaryUi() {
   $("chip-name").textContent = (info ? info.name : prof && prof.name) || "—";
   $("chip-family").textContent = (info ? info.family : prof && prof.family) || "—";
   if (info) {
-    $("chip-state").textContent = prof ? `${info.state} (catalog: ${prof.name})` : info.state;
+    $("chip-state").textContent = boardHasOldCopy() ? `${info.state} (changed since: arm it again)`
+      : prof ? `${info.state} (catalog: ${prof.name})` : info.state;
     $("chip-id").textContent = `${fmtId(info.id)}${info.norId ? ` / ${fmtId(info.norId)}` : ""}`;
     $("chip-ver").textContent = `Session v${info.sessionVer} / schema v${info.schemaVer}`;
   } else if (prof) {
@@ -746,6 +755,7 @@ function updateChipSummaryUi() {
   }
 
   $("btn-auto-match").disabled = !info || !state.catalog.length;
+  $("btn-add-detected").hidden = !detectedChipCanBeAdded();
   updateHexGeomBar();
   renderOobLayoutMap();
   renderBusDiagnostics();
@@ -779,11 +789,21 @@ async function loadCatalog() {
     const resp = await fetch("./chips_catalog.json");
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const json = await resp.json();
-    state.catalog = json.chips || [];
+    state.official = json.chips || [];
     state.heldBack = json.held_back || [];
-    $("chipdb-count").textContent = `${state.catalog.length} validated chips (schema v${json.schema_ver}, ${json.profile_size}-byte flat profile)`;
-    renderCatalogTable();
-    updateChipSummaryUi();
+    state.nandTemplates = json.nand_templates || {};
+    state.blobFields = json.blob_fields || {};
+    chipForm = createChipForm({
+      templates: state.nandTemplates,
+      nameProblem: ownNameProblem,
+      findHeldBack: heldBackById,
+      readLayout: readLayoutFromChip,
+      save: saveOwnChip,
+    });
+    loadMyChips();
+    $("btn-add-chip").disabled = false;
+    $("btn-chips-load").disabled = false;
+    updateConnectionUi();
   } catch (err) {
     $("chipdb-count").textContent = `Catalog unavailable (${err.message}).`;
   }
@@ -805,14 +825,18 @@ function matchesChipSearch(chip, rawQuery) {
   return false;
 }
 
+const fmtVcc = (mv) => (mv === null ? "not known" : `${(mv / 1000).toFixed(1)} V`);
+
 // How well a chip is known, from strongest to weakest.
 function evidenceText(chip) {
+  if (chip.mine) return "My chip";
   if (chip.confirmed) return "Confirmed by a dump";
   const n = chip.listed_by.length;
   return n ? `Listed by ${n} project${n === 1 ? "" : "s"}` : "From its datasheet";
 }
 
 function evidenceDetail(chip) {
+  if (chip.mine) return `Added by you in this browser${chip.datasheet ? ` from ${chip.datasheet}` : ""}`;
   if (chip.confirmed) return `${evidenceText(chip)}: ${chip.confirmed}`;
   const from = chip.listed_by.length ? `: ${chip.listed_by.join(", ")}` : "";
   return `${evidenceText(chip)}${from}; not confirmed by a real dump`;
@@ -852,7 +876,7 @@ function renderCatalogTable() {
     if (fam && c.family !== fam) return false;
     if (resOnly && !c.resident) return false;
     return matchesChipSearch(c, query);
-  });
+  }).sort((a, b) => Boolean(b.mine) - Boolean(a.mine)); // your own chips first
 
   const held = resOnly || (fam && fam !== "spi-nand")
     ? [] : state.heldBack.filter((c) => matchesChipSearch(c, query));
@@ -872,10 +896,11 @@ function renderCatalogTable() {
     tr.appendChild(makeEl("td", "mono", chip.id ? fmtId(chip.id.slice(0, chip.id_flags & 1 ? 3 : 2)) : "—"));
     tr.appendChild(makeEl("td", "mono", fmtBytes(chip.size_bytes)));
     tr.appendChild(makeEl("td", "mono", `${chip.page_size} / ${chip.spare_size}`));
-    tr.appendChild(makeEl("td", "mono", `${(chip.vcc_mv / 1000).toFixed(1)} V`));
+    tr.appendChild(makeEl("td", "mono", fmtVcc(chip.vcc_mv)));
 
     const stTd = document.createElement("td");
-    stTd.appendChild(makeEl("span", chip.resident ? "tag tag-ok" : "tag", chip.resident ? "Resident" : "Pushable"));
+    if (chip.blocked) stTd.appendChild(makeEl("span", "tag tag-warn", "Not armable"));
+    else stTd.appendChild(makeEl("span", chip.resident ? "tag tag-ok" : "tag", chip.resident ? "Resident" : "Pushable"));
     tr.appendChild(stTd);
     tr.appendChild(makeEl("td", null, evidenceText(chip)));
     tr.appendChild(inspectCell(() => openChipDialog(chip)));
@@ -908,14 +933,15 @@ $("db-resident").addEventListener("change", renderCatalogTable);
 // A low-voltage part also needs the person to confirm how it is wired.
 function dialogChipIsReady() {
   const chip = state.dlgChip;
-  return Boolean(chip) && (!chip.low_voltage || $("chip-dlg-volt-ok").checked);
+  return Boolean(chip) && !chip.blocked && (!chip.low_voltage || $("chip-dlg-volt-ok").checked);
 }
 
 $("chip-dlg-volt-ok").addEventListener("change", updateConnectionUi);
 
 // `chip` is null for a held-back part, which has nothing to apply or arm.
-function showChipDialog(title, rows, chip) {
+function showChipDialog(title, rows, chip, held = null) {
   state.dlgChip = chip;
+  state.dlgHeld = held;
   setDialogError("chip-dlg-error", "");
   $("chip-dlg-title").textContent = title;
   const dl = $("chip-dlg-dl");
@@ -927,6 +953,12 @@ function showChipDialog(title, rows, chip) {
   $("chip-dlg-actions").hidden = !chip;
   $("chip-dlg-volt").hidden = !(chip && chip.low_voltage);
   $("chip-dlg-volt-ok").checked = false;
+  $("chip-dlg-blocked").textContent = (chip && chip.blocked) || "";
+  $("chip-dlg-blocked").hidden = !(chip && chip.blocked);
+  $("btn-dlg-edit").hidden = !(chip && chip.mine);
+  $("btn-dlg-delete").hidden = !(chip && chip.mine);
+  $("btn-dlg-delete").textContent = "Delete";
+  $("chip-dlg-held-actions").hidden = !(held && held.completable);
   updateConnectionUi();
   chipDialog.showModal();
 }
@@ -941,14 +973,14 @@ function openHeldBackDialog(chip) {
       `${project} says`,
       `page ${g.page_size} B, spare ${g.spare_size} B, ${g.pages_per_block} pg/blk, ${g.total_blocks} blocks, ${g.planes} plane(s)`,
     ]),
-  ], null);
+  ], null, chip);
 }
 
 function openChipDialog(chip) {
   showChipDialog(chip.name, [
     ["Family", chip.family],
     ["Vendor profile", chip.profile],
-    ["Status", chip.resident ? "Resident in firmware" : "Host-pushable PRF blob"],
+    ["Status", chip.blocked ? "Saved, but cannot be armed yet" : chip.resident ? "Resident in firmware" : "Host-pushable PRF blob"],
     ["Evidence", evidenceDetail(chip)],
     ["JEDEC ID", chip.id ? fmtId(chip.id) : "None (serial EEPROM)"],
     ["Aliases", chip.aliases && chip.aliases.length ? chip.aliases.join(", ") : "—"],
@@ -956,7 +988,7 @@ function openChipDialog(chip) {
     ["Geometry", `page ${chip.page_size} B, spare ${chip.spare_size} B, ${chip.pages_per_block} pg/blk, ${chip.total_blocks} blocks`],
     ["Planes / Read mode", `${chip.planes} plane(s) / ${chip.read_mode}`],
     ["ECC scheme", chip.raw_only ? "unknown, so raw dumps only (ECC off)" : chip.ecc_scheme],
-    ["Supply (VCC)", `${chip.vcc_mv} mV`],
+    ["Supply (VCC)", chip.vcc_mv === null ? "not known" : `${chip.vcc_mv} mV`],
     ["BBM rule", chip.spare_size > 0 ? `spare+${chip.bbm.offset}, ${chip.bbm.length} B, good 0x${chip.bbm.good.toString(16).toUpperCase()}, pages: ${chip.bbm.pages.join(", ")}` : "n/a"],
     ["OOB free regions", chip.oob_free && chip.oob_free.length ? chip.oob_free.map(([o, l]) => `${o}+${l}`).join(", ") : "—"],
     ["OOB ECC regions", chip.oob_ecc && chip.oob_ecc.length ? chip.oob_ecc.map(([o, l]) => `${o}+${l}`).join(", ") : "—"],
@@ -988,50 +1020,93 @@ $("btn-dlg-use-offline").addEventListener("click", async () => {
   }
 });
 
+function rememberArmed({ name, blob_hex }) {
+  try {
+    localStorage.setItem(ARMED_KEY, JSON.stringify({ name, blob_hex }));
+    state.armed = null;
+  } catch {
+    state.armed = { name, blob_hex }; // lost on reload, and then the page asks to arm it again
+  }
+}
+
+function lastArmed() {
+  if (state.armed) return state.armed;
+  try {
+    return JSON.parse(localStorage.getItem(ARMED_KEY));
+  } catch {
+    return null;
+  }
+}
+
+// The board keeps its own copy of an armed chip and reports only the name, so an
+// edit made since then (here or in another tab) does not reach it.
+function boardHasOldCopy() {
+  const { info, deviceProfile: chip } = state;
+  if (!info || info.state !== "pushed") return false;
+  const armed = lastArmed();
+  if (armed && armed.name === info.name) return !chip || chip.blob_hex !== armed.blob_hex;
+  return Boolean(chip && chip.mine); // armed from somewhere else: the sizes may differ
+}
+
+async function armChip(chip) {
+  await withHwBusy(async () => {
+    setStatus(`Staging & arming ${chip.name} ('P' → 'A')...`);
+    let echo;
+    try {
+      echo = await serial.stageAndArmProfile(fromHex(chip.blob_hex));
+    } catch (err) {
+      if (!/E_ID_MISMATCH/.test(err.message)) throw err;
+      const { id, norId } = state.info;
+      const read = fmtId((chip.family === "spi-nor" && norId) || id);
+      throw new Error(`the board read ID ${read}, which is not the ID of ${chip.name}`);
+    }
+    rememberArmed(chip);
+    adoptDevice(await serial.identify());
+    updateChipSummaryUi();
+    setStatus(`Armed ${echo.name} (${echo.pageSize} B page, ${echo.totalBlocks} blocks).`);
+  });
+}
+
 $("btn-dlg-stage-arm").addEventListener("click", async () => {
   const chip = state.dlgChip;
   if (!chip || !serial.capabilities.binarySession) return;
   setDialogError("chip-dlg-error", "");
   try {
-    await withHwBusy(async () => {
-      setStatus(`Staging & arming ${chip.name} ('P' → 'A')...`);
-      const blob = fromHex(chip.blob_hex);
-      const echo = await serial.stageAndArmProfile(blob);
-      adoptDevice(await serial.identify());
-      updateChipSummaryUi();
-      chipDialog.close();
-      setStatus(`Armed ${echo.name} (${echo.pageSize} B page, ${echo.totalBlocks} blocks).`);
-    });
+    await armChip(chip);
+    chipDialog.close();
   } catch (err) {
     setDialogError("chip-dlg-error", `Stage/arm failed: ${err.message}`);
     setStatus(`Stage/arm failed: ${err.message}`);
   }
 });
 
+const heldBackById = (id) => state.heldBack.find((c) => c.id.every((byte, i) => byte === id[i]));
+
 function findHeldBack(info) {
   if (info.state !== "unknown" && info.family !== "spi-nand") return undefined;
-  return state.heldBack.find((c) => c.id.every((byte, i) => byte === info.id[i]));
+  return heldBackById(info.id);
 }
 
-$("btn-auto-match").addEventListener("click", () => {
-  if (!state.info || !state.catalog.length) return;
-  const info = state.info;
+function catalogMatches(info) {
   const matchChip = (c, fam, id) => {
     if (!c.id || c.family !== fam) return false;
     if (c.id[0] !== id[0] || c.id[1] !== id[1]) return false;
     if ((c.id_flags & 1) && c.id[2] !== id[2]) return false;
     return true;
   };
-  let matches = [];
   if (info.state === "unknown") {
     const nandMatches = state.catalog.filter((c) => matchChip(c, "spi-nand", info.id));
     const norMatches = info.norId ? state.catalog.filter((c) => matchChip(c, "spi-nor", info.norId)) : [];
-    matches = [...nandMatches, ...norMatches];
-  } else {
-    const id = info.family === "spi-nor" ? (info.norId || info.id) : info.id;
-    matches = state.catalog.filter((c) => matchChip(c, info.family, id));
+    return [...nandMatches, ...norMatches];
   }
+  const id = info.family === "spi-nor" ? (info.norId || info.id) : info.id;
+  return state.catalog.filter((c) => matchChip(c, info.family, id));
+}
 
+$("btn-auto-match").addEventListener("click", () => {
+  if (!state.info || !state.catalog.length) return;
+  const info = state.info;
+  const matches = catalogMatches(info);
   if (matches.length === 1) {
     openChipDialog(matches[0]);
   } else if (matches.length > 1) {
@@ -1049,7 +1124,202 @@ $("btn-auto-match").addEventListener("click", () => {
     renderCatalogTable();
     setStatus(`This looks like ${held.name}, which is held back: ${held.reason}.`);
   } else {
-    setStatus(`No exact catalog match for NAND ${fmtId(info.id)} / NOR ${fmtId(info.norId)}.`);
+    const next = detectedChipCanBeAdded() ? ' Press "Add this chip" to enter it from its datasheet.' : "";
+    setStatus(`No exact catalog match for NAND ${fmtId(info.id)} / NOR ${fmtId(info.norId)}.${next}`);
+  }
+});
+
+// ---- My chips: added in this browser ----
+const MY_CHIPS_KEY = "my-chips";
+const ARMED_KEY = "armed-chip";
+let chipForm = null; // created once the catalog is loaded
+
+function readStoredChips() {
+  try {
+    const list = JSON.parse(localStorage.getItem(MY_CHIPS_KEY) || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return []; // storage blocked, or not ours
+  }
+}
+
+const sameName = (a, b) => a.toUpperCase() === b.toUpperCase();
+
+function isUsableChip(chip) {
+  try {
+    return !checkChip(chip, state.nandTemplates).length;
+  } catch {
+    return false; // not even shaped like a chip
+  }
+}
+
+function setMyChips(chips) {
+  state.myChips = chips;
+  const clash = "The catalog now has its own chip with this name. Edit yours and give it another name.";
+  state.catalog = [...state.official, ...chips.map((chip) => catalogEntry(
+    chip, state.nandTemplates, state.blobFields,
+    state.official.some((c) => sameName(c.name, chip.name)) ? clash : "",
+  ))];
+  $("btn-chips-download").disabled = !chips.length;
+  if (state.info) adoptDevice({ info: state.info });
+  renderCatalogTable();
+  updateChipSummaryUi();
+}
+
+function loadMyChips() {
+  const stored = readStoredChips();
+  const usable = stored.filter(isUsableChip);
+  setMyChips(usable);
+  if (usable.length < stored.length) {
+    setStatus(`${stored.length - usable.length} of your saved chips could not be read and are not shown.`);
+  }
+}
+
+// Returns a warning when the browser would not keep the chips, or "".
+function storeMyChips(chips) {
+  const unreadable = readStoredChips().filter((chip) => !isUsableChip(chip)); // not ours to delete
+  let warning = "";
+  try {
+    localStorage.setItem(MY_CHIPS_KEY, JSON.stringify([...unreadable, ...chips]));
+  } catch {
+    warning = " This browser would not store it, so it is gone when you close this page. Download your chips to keep them.";
+  }
+  setMyChips(chips);
+  return warning;
+}
+
+// Another tab changed the list: follow it, so neither tab overwrites the other.
+window.addEventListener("storage", (e) => {
+  if (e.key === MY_CHIPS_KEY || e.key === null) loadMyChips();
+});
+
+function ownNameProblem(name, editing = "") {
+  const official = state.official.find((c) => [c.name, ...c.aliases].some((n) => sameName(n, name)));
+  if (official) return `The catalog already has this name (${official.name}). Choose another one.`;
+  const mine = state.myChips.some((c) => sameName(c.name, name) && !sameName(c.name, editing));
+  return mine ? "You already have a chip with this name." : "";
+}
+
+async function saveOwnChip(chip, { editing, arm }) {
+  const at = editing ? state.myChips.findIndex((c) => sameName(c.name, editing)) : -1;
+  const warning = storeMyChips(at < 0 ? [...state.myChips, chip] : state.myChips.with(at, chip));
+  const old = boardHasOldCopy() ? " The board still has the old version: arm it again before you read." : "";
+  setStatus(`Saved ${chip.name} as your own chip.${old}${warning}`);
+  if (!arm) return "";
+  const entry = state.catalog.find((c) => c.mine && c.name === chip.name);
+  if (entry.low_voltage) {
+    openChipDialog(entry); // asks how it is wired before it can be armed
+    return "";
+  }
+  try {
+    await armChip(entry);
+    return "";
+  } catch (err) {
+    setStatus(`Saved ${chip.name}, but it is not armed: ${err.message}`);
+    return `Saved, but not armed: ${err.message}.`;
+  }
+}
+
+// An unknown SPI NAND chip that really answered. A plausible NOR ID means the NAND
+// view of the same bytes is noise (same rule as dump.py).
+function detectedChipCanBeAdded() {
+  const { info } = state;
+  if (!chipForm || !info || info.state !== "unknown") return false;
+  const flat = info.id.every((b) => b === 0xff) || info.id.every((b) => b === 0);
+  const nor = info.norId && info.norId[0] !== 0 && info.norId[0] !== 0xff;
+  const held = heldBackById(info.id);
+  return !flat && !nor && !catalogMatches(info).length && (!held || held.completable);
+}
+
+function heldBackStart(held) {
+  const filled = Object.keys(held.agreed).length
+    ? "Only the values that every project agrees on are filled in."
+    : "The sizes are left empty, because the sources contradict each other.";
+  return {
+    chip: { name: held.name, id: held.id, ...held.agreed },
+    note: `We held this chip back: ${held.reason}. ${filled} Check everything against the datasheet.`,
+  };
+}
+
+async function readLayoutFromChip() {
+  return withHwBusy(async () => {
+    const { geom } = await serial.streamPages({ mode: "range", startPage: 0, count: 1 });
+    return {
+      main_size: geom.pageSize - geom.spareSize,
+      spare_size: geom.spareSize,
+      pages_per_block: geom.pagesPerBlock,
+      total_blocks: geom.totalBlocks,
+    };
+  });
+}
+
+$("btn-add-chip").addEventListener("click", () => chipForm.open());
+
+$("btn-add-detected").addEventListener("click", () => {
+  const { info } = state;
+  const held = heldBackById(info.id);
+  // The firmware calls a chip MANUAL when it knows nothing about it. Any other name
+  // comes from the chip's own ONFI page, and then the board has its layout too.
+  const describesItself = info.name !== "MANUAL";
+  const read = info.id.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+  const start = held ? heldBackStart(held) : {
+    chip: { id: info.id.slice(0, 2), name: describesItself ? info.name : "" },
+    note: `The board read ${read}. Add the third byte only if the datasheet lists it as part of the ID.`,
+  };
+  chipForm.open({ ...start, canReadLayout: describesItself });
+});
+
+$("btn-dlg-complete").addEventListener("click", () => {
+  chipDialog.close();
+  chipForm.open(heldBackStart(state.dlgHeld));
+});
+
+$("btn-dlg-edit").addEventListener("click", () => {
+  const chip = state.myChips.find((c) => c.name === state.dlgChip.name);
+  chipDialog.close();
+  if (chip) chipForm.open({ chip, edit: true });
+});
+
+$("btn-dlg-delete").addEventListener("click", (e) => {
+  if (e.target.textContent === "Delete") {
+    e.target.textContent = "Click again to delete";
+    return;
+  }
+  const { name } = state.dlgChip;
+  chipDialog.close();
+  const warning = storeMyChips(state.myChips.filter((c) => c.name !== name));
+  setStatus(`Deleted ${name}.${warning && " This browser would not store the change."}`);
+});
+
+$("btn-chips-download").addEventListener("click", () => {
+  downloadBlob("my-chips.yml", toYaml(state.myChips), "text/yaml");
+  const incomplete = state.myChips.filter((c) => !c.datasheet || c.vcc_mv === null).map((c) => c.name);
+  setStatus(incomplete.length
+    ? `Downloaded my-chips.yml. The Studio can load it, but dump.py needs a datasheet link and a voltage first for: ${incomplete.join(", ")}.`
+    : "Downloaded my-chips.yml.");
+});
+
+$("btn-chips-load").addEventListener("click", () => $("chips-file-input").click());
+$("chips-file-input").addEventListener("change", async (e) => {
+  const [file] = e.target.files;
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const added = [];
+    const skipped = [];
+    for (const chip of parseYaml(await file.text())) {
+      const have = state.myChips.find((c) => sameName(c.name, chip.name));
+      if (have && JSON.stringify(have) === JSON.stringify(chip)) continue; // nothing new
+      const [problem] = checkChip(chip, state.nandTemplates);
+      const why = problem ? problem.message : ownNameProblem(chip.name);
+      if (why) skipped.push(`${chip.name} (${why})`);
+      else added.push(chip);
+    }
+    const warning = added.length ? storeMyChips([...state.myChips, ...added]) : "";
+    setStatus(`Loaded ${added.length} chip${added.length === 1 ? "" : "s"} from ${file.name}.`
+      + `${skipped.length ? ` Skipped: ${skipped.join("; ")}` : ""}${warning}`);
+  } catch (err) {
+    setStatus(`Nothing loaded from ${file.name}: ${err.message}`);
   }
 });
 
@@ -1483,8 +1753,12 @@ function updateCfgDirty() {
   $("cfg-dirty").hidden = !cfgIsDirty();
 }
 
-// A dump must run with the settings on screen, even if Apply was not clicked.
-async function applyPendingConfig() {
+// A dump must run with the chip and settings on screen, even if Apply was not clicked.
+async function prepareToRead() {
+  if (boardHasOldCopy()) {
+    throw new Error(`${state.info.name} was changed or deleted after it was armed, so the board still uses the old sizes. ` +
+      "Open the chip in the catalog and arm it again");
+  }
   if (!cfgIsDirty()) return;
   if (!$("cfg-form").reportValidity()) throw new Error("fix the highlighted setting first");
   setStatus("Applying your changed settings...");
@@ -1873,7 +2147,7 @@ async function runCapture(mode) {
     renderRepairSlots();
   }
 
-  await applyPendingConfig();
+  await prepareToRead();
   const chipProfile = state.deviceProfile;
   const chipName = (state.info && state.info.name) || null;
 
@@ -2008,7 +2282,7 @@ $("btn-heal").addEventListener("click", async () => {
 
   try {
     await withHwBusy(async () => {
-      await applyPendingConfig();
+      await prepareToRead();
       setStatus(`Healing ${relPending.length} bad page(s) via batched 'X' (max ${REREAD_MAX}/batch)...`);
       await serial.streamPages({
         mode: "reread",

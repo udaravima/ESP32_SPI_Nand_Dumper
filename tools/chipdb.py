@@ -240,6 +240,9 @@ def _flatten_family(db, name):
         raise ChipDBError(f"{name}: family '{c['family']}' has no flattener")
     if c["profile"] not in db["profiles"]:
         raise ChipDBError(f"{name}: unknown profile '{c['profile']}'")
+    if c.get("vcc_mv", 3300) is None:
+        # The Studio writes null for "not sure". Never fall back to 3.3 V here.
+        raise ChipDBError(f"{name}: its supply voltage is not known; set vcc_mv")
     fam, prof = db["families"][c["family"]], db["profiles"][c["profile"]]
     if c["family"] == "spi-nor":
         return _flatten_nor(name, c, fam, prof)
