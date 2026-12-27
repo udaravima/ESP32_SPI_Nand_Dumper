@@ -309,12 +309,18 @@ Alongside each dump, `dump.py` writes `<dump>.bin.meta.json`:
                 "total_blocks": 2048, "total_pages": 131072, "mfr_id": 44,
                 "dev_id": 36, "page_addr_bits": 6, "flags": 0,
                 "total_bytes": 286261248 },
+  "start_page": 0,
   "ecc_on": false, "quad": false, "verify": true,
   "bytes_received": 286261248,
   "profile": { "name": "MT29F2G01ABAGD", "source": "resident" },
   "timestamp": "..."
 }
 ```
+
+`start_page` is the chip page the file starts at: `0` for a full dump, the
+`--start-page` value for a range dump. Healing needs it to re-read the right pages. If an
+older range dump doesn't have it, add it by hand before using `--fix-badpages` or
+**Heal bad pages**.
 
 ## Post-processing & triage
 

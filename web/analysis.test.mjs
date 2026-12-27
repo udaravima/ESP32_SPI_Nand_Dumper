@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  carveMain,
   carveSlice,
   computeTriage,
   extractStrings,
   findPattern,
   generateDemoDump,
   inspectPartitions,
+  mainBytesAfter,
   majorityBytes,
   markerPages,
   parseSearchBytes,
@@ -329,4 +331,30 @@ test("inspectPartitions decodes uImage, SquashFS, FDT, ELF, and UBI# headers", (
   assert.match(enriched[2].summary, /Device Tree v17/);
   assert.match(enriched[3].summary, /32-bit LE.*ARM/);
   assert.match(enriched[4].summary, /erase_cnt=7/);
+});
+
+test("carveMain steps over spare bytes; mainBytesAfter counts firmware bytes only", () => {
+  const geom = { pageSize: 10, spareSize: 2 };
+  // Three pages of 8 main bytes (1..24) followed by 2 spare bytes (0xee).
+  const raw = Uint8Array.from({ length: 30 }, (_, i) =>
+    (i % 10 < 8 ? Math.floor(i / 10) * 8 + (i % 10) + 1 : 0xee));
+
+  assert.deepEqual([...carveMain(raw, 0, 24, geom)], Array.from({ length: 24 }, (_, i) => i + 1));
+  assert.deepEqual([...carveMain(raw, 6, 4, geom)], [7, 8, 9, 10]);
+  assert.deepEqual([...carveMain(raw, 9, 2, geom)], [9, 10], "a start inside the spare area moves to the next page");
+  assert.deepEqual([...carveMain(raw, 20, 999, geom)], [17, 18, 19, 20, 21, 22, 23, 24]);
+  assert.deepEqual([...carveMain(raw, 7, 3, { pageSize: 10, spareSize: 0 })], [8, 0xee, 0xee]);
+
+  assert.equal(mainBytesAfter(30, 0, geom), 24);
+  assert.equal(mainBytesAfter(30, 9, geom), 16);
+  assert.equal(mainBytesAfter(30, 4), 26);
+});
+
+test("inspectPartitions offers no exact size when only spare bytes make the image seem to fit", () => {
+  const raw = new Uint8Array(4 * 2176);
+  raw.set([0x68, 0x73, 0x71, 0x73], 0);
+  new DataView(raw.buffer).setUint32(40, 4 * 2048 + 1, true); // one byte more than the main area holds
+  const sig = [{ offset: 0, name: "SquashFS (LE)", description: "" }];
+  assert.equal(inspectPartitions(raw, sig, { pageSize: 2176, spareSize: 128 })[0].exactSize, null);
+  assert.equal(inspectPartitions(raw, sig)[0].exactSize, 4 * 2048 + 1);
 });

@@ -366,6 +366,11 @@ main {
 .panels > [role="tabpanel"] {
   grid-area: 1 / 1;
 }
+/* hidden="until-found" hides the content but keeps the box, and the panels share
+   one grid cell: without this the last panel swallows every click on the others. */
+.panels > [role="tabpanel"][hidden] {
+  pointer-events: none;
+}
 .panel-body {
   display: flex;
   flex-direction: column;
@@ -1103,6 +1108,11 @@ button.primary {
   background: var(--accent-fill);
   border-color: var(--accent-fill);
   color: #fff;
+}
+/* The generic button:hover background is more specific, and hid the white text. */
+button.primary:hover:not(:disabled),
+button.seg-btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--accent-fill);
 }
 .seg-btn[aria-pressed="true"] {
   background: var(--accent-fill);

@@ -53,7 +53,7 @@ source .venv/bin/activate
 pip install -r requirements-dev.txt pyserial
 ```
 
-- `requirements-dev.txt` installs `pyyaml` and `pytest` (needed for `tools/chipdb.py`, codegen scripts, and tests).
+- `requirements-dev.txt` installs `pyyaml`, `pytest`, and `playwright` (needed for `tools/chipdb.py`, codegen scripts, and tests; the browser tests also need Google Chrome).
 - `pyserial` is optional and only required for `dump.py --serial <port>` (direct USB-CDC binary mode).
 
 ### 3. Install PlatformIO (to build, flash & run C tests)

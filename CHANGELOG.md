@@ -6,6 +6,33 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **OpenFlash Studio: mouse clicks did nothing on five of the six tabs in Chrome.**
+  The hidden UART panel lay on top of the others and swallowed every click.
+- **OpenFlash Studio: "Load .bin" and "Add dump(s)" silently ignored the chosen files.**
+- **Carving from a raw NAND dump** mixed spare/OOB bytes into the firmware and cut its
+  end off. Carving a detected signature now leaves the spare bytes out; "Carve custom
+  range" still cuts raw bytes unless "Firmware only" is ticked.
+- **Healing a range dump** could fetch the wrong chip pages and report them as
+  recovered (Studio and `dump.py --fix-badpages`). `dump.py` now records `start_page`
+  in `.meta.json`. A range dump without it, or a dump from a different chip, is
+  refused instead of being patched with wrong data.
+- **Repaired dumps** were always labelled "all pages CRC OK". Pages that are unresolved, or
+  that failed their CRC in every copy, are now listed (and can be healed), and a dump merged by vote is no longer called verified.
+- **The chip name on screen, and in exported metadata,** could be a profile armed for an
+  earlier chip. It now comes from the connected board.
+- **A link that drops mid-dump** no longer loses the pages already received.
+  The result is marked as an incomplete dump, also after saving and reopening it.
+- **Changed settings** (clock, ECC, presets...) are now used by the next dump, range peek
+  or heal even if "Apply config" was not clicked, with a note while they are pending.
+- Blue buttons no longer turn white-on-white under the mouse.
+- Clean `dump.py` dumps are shown as CRC-verified instead of "unverified".
+
+### Added
+- Browser tests for OpenFlash Studio (`tests/test_web_ui.py`): real Chrome driven
+  against a fake chip (`tests/fake_chip.py`). They run with `pytest`, and are skipped
+  locally when Playwright or Chrome is not installed.
+
 ## [4.0.0-rc.4] - 2026-12-27
 
 Pre-release shipping **OpenFlash Studio v2.0 (`web/`)**, the pure-stdlib

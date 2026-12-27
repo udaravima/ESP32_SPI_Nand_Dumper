@@ -762,9 +762,19 @@ export class SerialClient {
         let winBytes = 0;
         let winStart = tStart;
         let mbps = 0;
+        let received = 0;
 
         for (let p = 0; p < totalPages; p++) {
-          const rec = await this.readExact(geom.pageSize + (framed ? 4 : 0), 15000);
+          let rec;
+          try {
+            rec = await this.readExact(geom.pageSize + (framed ? 4 : 0), 15000);
+          } catch (err) {
+            // Hand over what did arrive, so a dropped link doesn't cost the whole dump.
+            if (received > 0) {
+              err.partial = { data: data.subarray(0, received * geom.pageSize), geom, badPages, pagesReceived: received };
+            }
+            throw err;
+          }
           const page = rec.subarray(0, geom.pageSize);
           let ok = true;
           if (framed) {
@@ -773,6 +783,7 @@ export class SerialClient {
             if (!ok) badPages.push(p);
           }
           data.set(page, p * geom.pageSize);
+          received = p + 1;
           if (onPage) onPage(p, page, ok);
 
           winBytes += geom.pageSize;

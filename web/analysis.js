@@ -283,6 +283,11 @@ export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
   let totalDifferences = 0;
   let majorityFixes = 0;
   let unresolvable = 0;
+  const unresolvedPages = new Set();
+  const markUnresolved = (absOff) => {
+    unresolvable++;
+    if (pageSize > 0) unresolvedPages.add(Math.floor(absOff / pageSize));
+  };
 
   if (chosen === "crc-guided") {
     const totalPages = totalSize / pageSize;
@@ -340,7 +345,7 @@ export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
             totalDifferences++;
             if (!res.agreed) {
               if (res.resolved) majorityFixes++;
-              else unresolvable++;
+              else markUnresolved(absOff);
             }
             if (diffSamples.length < MAX_DIFF_SAMPLES) {
               diffSamples.push({
@@ -364,7 +369,7 @@ export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
           if (!res.agreed) {
             totalDifferences++;
             if (res.resolved) majorityFixes++;
-            else unresolvable++;
+            else markUnresolved(absOff);
             const outVal = majPage[i];
             for (let f = 0; f < numFiles; f++) {
               if (byteVals[f] !== outVal) perFileErrors[f]++;
@@ -395,7 +400,7 @@ export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
       repairedData[i] = res.value;
       totalDifferences++;
       if (res.resolved) majorityFixes++;
-      else unresolvable++;
+      else markUnresolved(i);
       for (let f = 0; f < numFiles; f++) {
         if (byteVals[f] !== res.value) perFileErrors[f]++;
       }
@@ -413,6 +418,7 @@ export function repairDumps(dumps, { pageSize = 0, strategy = "auto" } = {}) {
     totalDifferences,
     majorityFixes,
     unresolvable,
+    unresolvedPages: [...unresolvedPages].sort((a, b) => a - b),
     perFileErrors,
     diffSamples,
   };
@@ -538,6 +544,36 @@ export function carveSlice(data, offset, length) {
   return data.slice(start, end);
 }
 
+// How many main-area (firmware) bytes lie at or after raw `offset` in a dump of
+// `size` bytes. Raw NAND dumps have spare/OOB bytes after every page; those don't count.
+export function mainBytesAfter(size, offset, { pageSize = 0, spareSize = 0 } = {}) {
+  const hasSpare = pageSize > 0 && spareSize > 0 && spareSize < pageSize;
+  const mainSize = pageSize - spareSize;
+  const mainUpTo = (n) => (hasSpare
+    ? Math.floor(n / pageSize) * mainSize + Math.min(n % pageSize, mainSize)
+    : n);
+  return Math.max(0, mainUpTo(size) - mainUpTo(offset));
+}
+
+// Cuts `length` firmware bytes starting at raw `offset`, stepping over the
+// spare/OOB bytes between pages. Without a spare area this is a plain slice.
+export function carveMain(data, offset, length, geom = {}) {
+  const { pageSize = 0, spareSize = 0 } = geom;
+  if (!(pageSize > 0 && spareSize > 0 && spareSize < pageSize)) return carveSlice(data, offset, length);
+  const mainSize = pageSize - spareSize;
+  const out = new Uint8Array(Math.min(Math.floor(length), mainBytesAfter(data.length, offset, geom)));
+  let src = offset;
+  let done = 0;
+  while (done < out.length) {
+    const inPage = src % pageSize;
+    const n = Math.min(Math.max(0, mainSize - inPage), out.length - done);
+    out.set(data.subarray(src, src + n), done);
+    done += n;
+    src += pageSize - inPage;
+  }
+  return out;
+}
+
 export function findPattern(data, needleBytes, startOffset = 0) {
   if (!needleBytes || needleBytes.length === 0) return -1;
   const nLen = needleBytes.length;
@@ -617,13 +653,14 @@ const UIMAGE_ARCH = { 2: "ARM", 3: "x86", 5: "MIPS", 7: "PowerPC", 22: "ARM64", 
 const UIMAGE_COMP = { 0: "none", 1: "gzip", 2: "bzip2", 3: "lzma", 4: "lzo", 5: "lz4" };
 const ELF_MACHINE = { 3: "x86", 8: "MIPS", 20: "PowerPC", 40: "ARM", 62: "x86-64", 183: "AArch64", 243: "RISC-V" };
 
-export function inspectPartitions(data, signatures = []) {
+export function inspectPartitions(data, signatures = [], geom = {}) {
   const td = new TextDecoder("ascii");
   const availAt = (off) => Math.max(0, data.length - off);
 
   return signatures.map((sig) => {
     const off = sig.offset;
     const rem = availAt(off);
+    const mainRem = mainBytesAfter(data.length, off, geom); // header sizes count firmware bytes only
     const dv = rem >= 4 ? new DataView(data.buffer, data.byteOffset + off, rem) : null;
     let summary = sig.description || "";
     let exactSize = null;
@@ -638,7 +675,7 @@ export function inspectPartitions(data, signatures = []) {
       const nul = rawName.indexOf(0);
       const nameStr = td.decode(nul >= 0 ? rawName.subarray(0, nul) : rawName).replace(/[^\x20-\x7e]/g, "").trim();
       const total = 64 + dataSize;
-      if (dataSize > 0 && total <= rem) exactSize = total;
+      if (dataSize > 0 && total <= mainRem) exactSize = total;
       summary = `${nameStr || "uImage"} · ${arch}/${comp} · data ${dataSize.toLocaleString()} B · load 0x${loadAddr.toString(16)} entry 0x${entryAddr.toString(16)}`;
     } else if ((sig.name === "SquashFS (LE)" || sig.name === "SquashFS (BE)") && dv && rem >= 48) {
       const le = sig.name === "SquashFS (LE)";
@@ -650,13 +687,13 @@ export function inspectPartitions(data, signatures = []) {
       const lo = dv.getUint32(le ? 40 : 44, le);
       const hi = dv.getUint32(le ? 44 : 40, le);
       const bytesUsed = hi * 4294967296 + lo;
-      if (bytesUsed >= 96 && bytesUsed <= rem) exactSize = bytesUsed;
+      if (bytesUsed >= 96 && bytesUsed <= mainRem) exactSize = bytesUsed;
       const comp = SQUASHFS_COMP[compId] || `comp#${compId}`;
       summary = `v${major}.${minor} · ${comp} · ${inodes.toLocaleString()} inodes · blk ${blkSize.toLocaleString()} B${bytesUsed ? ` · ${bytesUsed.toLocaleString()} B` : ""}`;
     } else if (sig.name === "FDT / DTB" && dv && rem >= 24) {
       const totalSize = dv.getUint32(4, false);
       const ver = dv.getUint32(20, false);
-      if (totalSize >= 40 && totalSize <= rem) exactSize = totalSize;
+      if (totalSize >= 40 && totalSize <= mainRem) exactSize = totalSize;
       summary = `Device Tree v${ver} · ${totalSize.toLocaleString()} B`;
     } else if (sig.name === "ELF" && dv && rem >= 20) {
       const bits = data[off + 4] === 2 ? "64-bit" : data[off + 4] === 1 ? "32-bit" : "?";

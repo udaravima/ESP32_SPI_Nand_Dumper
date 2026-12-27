@@ -452,10 +452,14 @@ def dump_family(flags):
     return "spi-nor" if flags & FLAG_NOR else "spi-nand"
 
 
-def write_metadata(out_path, geom, byte_count, result=None, profile=None):
-    """Write the <out_path>.meta.json sidecar next to the dump."""
+def write_metadata(out_path, geom, byte_count, result=None, profile=None, start_page=0):
+    """Write the <out_path>.meta.json sidecar next to the dump.
+
+    `start_page` is the chip page the file starts at. Without it a range dump
+    can't be healed: its bad pages would be re-read from the wrong place."""
     meta = {
         "geometry": geom,
+        "start_page": start_page,
         "ecc_on": bool(geom["flags"] & FLAG_ECC_ON),
         "quad": bool(geom["flags"] & FLAG_QUAD),
         "verify": bool(geom["flags"] & FLAG_VERIFY),
@@ -581,10 +585,27 @@ def send_reread_request(sock, page_indices):
     return _read_dump_header_or_refusal(sock, "X")
 
 
+def dump_start_page(meta):
+    """The chip page a dump starts at, from its .meta.json.
+
+    Range dumps made before `start_page` was recorded raise ValueError: guessing
+    0 would heal them with pages from the wrong part of the chip."""
+    if meta.get("start_page") is not None:
+        return int(meta["start_page"])
+    geom = meta["geometry"]
+    if geom["total_pages"] < geom["total_blocks"] * geom["pages_per_block"]:
+        raise ValueError("this is a range dump, but its .meta.json has no start_page; "
+                         "add the --start-page value it was made with")
+    return 0
+
+
 def heal_badpages(sock, dump_path, bad_pages, page_size, batch_size=REREAD_MAX,
-                  request_fn=None):
+                  request_fn=None, start_page=0, chip_id=None):
     """Re-read only `bad_pages` from the device and patch CRC-good pages in place.
 
+    `bad_pages` count from the start of the file; `start_page` is the chip page
+    the file starts at (0 for a full dump, --start-page for a range dump).
+    `chip_id` is the (mfr, dev) ID the dump was made from; another chip is refused.
     Returns (healed_pages, still_bad_pages). Only pages whose proto-v2 CRC seal
     passes overwrite the existing file.
     """
@@ -596,11 +617,15 @@ def heal_badpages(sock, dump_path, bad_pages, page_size, batch_size=REREAD_MAX,
     with open(dump_path, "r+b") as fh:
         for i in range(0, len(unique_pages), batch_size):
             batch = unique_pages[i:i + batch_size]
-            geom = req(sock, batch)
+            geom = req(sock, [start_page + idx for idx in batch])
             if geom["page_size"] != page_size:
                 raise ValueError(
                     f"page size mismatch: dump {page_size}, device {geom['page_size']}"
                 )
+            found = (geom["mfr_id"], geom["dev_id"])
+            if chip_id and any(chip_id) and chip_id != found:
+                raise ValueError("this dump is from a different chip (ID %02X %02X) than the "
+                                 "one connected (%02X %02X)" % (*chip_id, *found))
             if geom["total_pages"] != len(batch):
                 raise ValueError(
                     f"page count mismatch: asked {len(batch)}, got {geom['total_pages']}"
@@ -775,7 +800,10 @@ def main(argv=None):
             with open(bad_path) as f:
                 bad_list = json.load(f).get("bad_pages", [])
             with open(meta_path) as f:
-                page_size = json.load(f)["geometry"]["page_size"]
+                meta = json.load(f)
+            page_size = meta["geometry"]["page_size"]
+            start_page = dump_start_page(meta)
+            chip_id = (meta["geometry"].get("mfr_id", 0), meta["geometry"].get("dev_id", 0))
         except (OSError, ValueError, KeyError) as e:
             print(f"[!] Cannot load sidecars for {dump_path}: {e}")
             sock.close()
@@ -786,7 +814,8 @@ def main(argv=None):
             return
         print(f"[*] Re-reading {len(bad_list)} bad page(s) in place via 'X'...")
         try:
-            healed, still_bad = heal_badpages(sock, dump_path, bad_list, page_size)
+            healed, still_bad = heal_badpages(sock, dump_path, bad_list, page_size,
+                                              start_page=start_page, chip_id=chip_id)
         except (SessionError, IOError, ValueError) as e:
             print(f"[!] Repair failed: {e}")
             sock.close()
@@ -865,7 +894,8 @@ def main(argv=None):
         with open(out_file, 'wb') as f:
             res = receive_pages(sock, geom, f, progress)
 
-        write_metadata(out_file, geom, res.bytes_received, res, profile)
+        write_metadata(out_file, geom, res.bytes_received, res, profile,
+                       start_page=args.start_page or 0)
         el = time.time() - start_time
         avg = res.bytes_received / el / (1024 * 1024) if el > 0 else 0
         print(f"\n[*] Dump complete! Saved to {out_file}")

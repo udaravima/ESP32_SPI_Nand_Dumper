@@ -224,6 +224,7 @@
                   <label class="check-inline"><input id="cfg-ecc" type="checkbox"><span>On-die ECC</span></label>
                   <label class="check-inline"><input id="cfg-verify" type="checkbox" checked><span>Double-read verify</span></label>
                 </div>
+                <p id="cfg-dirty" class="hint span-2" role="status" hidden>Changed but not applied yet. Your next dump, range peek or heal will use these settings.</p>
                 <div class="actions span-2">
                   <button id="btn-apply-cfg" type="submit" disabled>Apply config</button>
                   <button id="btn-calibrate" type="button" disabled>Auto-calibrate clock ('K')</button>
@@ -697,6 +698,9 @@
       <div class="field span-2">
         <label for="carve-name">Output filename</label>
         <input id="carve-name" type="text" value="carved_slice.bin" required>
+      </div>
+      <div id="carve-skip-row" class="span-2" hidden>
+        <label class="check-inline"><input id="carve-skip-oob" type="checkbox"><span>Firmware only: leave out the spare/OOB bytes between pages</span></label>
       </div>
       <div class="actions span-2">
         <button id="btn-carve-dl" class="primary" type="submit">Download slice</button>
